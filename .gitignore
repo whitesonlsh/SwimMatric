@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+data/
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+build/
+dist/
+release/
+*.spec
+.vscode/
+.DS_Store
+Thumbs.db

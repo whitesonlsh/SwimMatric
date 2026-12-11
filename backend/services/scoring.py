@@ -1,0 +1,620 @@
+import json
+import re
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+from sqlalchemy.orm import Session
+
+from backend.models import Athlete, Entry, Event, Heat, LaneAssignment, Meet, Unit
+from backend.schemas import parse_meet_config
+
+
+def parse_time_to_ms(raw: Optional[str]) -> Optional[int]:
+    """
+    Parse swimming time strings into integer milliseconds.
+    Supports:
+      - Under 1 min: '25.37', '0:25.37', '00:25.37' -> 25370 ms
+      - Over 1 min:  '1:07.57', '01:07.57', '1:07.5', '1:07:57' (mm:ss:cc) -> 67570 ms
+      - Chinese symbols: '1：07.57', '1′07″57', '25″37', '25。37'
+      - Fast numpad shorthand (>=4 pure digits):
+        '2537' -> 25.37 (25370 ms)
+        '10757' -> 1:07.57 (67570 ms)
+        '120757' -> 12:07.57 (727570 ms)
+    Returns None for empty string. Raises ValueError for malformed input.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+
+    # Normalize punctuation
+    s = (
+        s.replace("：", ":")
+        .replace("′", ":")
+        .replace("'", ":")
+        .replace("″", ".")
+        .replace('"', ".")
+        .replace("。", ".")
+        .replace("，", ".")
+        .replace(",", ".")
+        .replace(" ", "")
+    )
+    if s.endswith(".") and s.count(".") == 1 and ":" in s:
+        s = s[:-1]
+
+    # Pure digits shorthand: e.g. 2537 -> 25.37, 10757 -> 1:07.57
+    if re.fullmatch(r"\d+", s):
+        if len(s) < 4:
+            raise ValueError(f"时间格式无效: '{raw}'（请输入如 25.37、1:07.57、1:07:57 或 4位以上简输 2537 / 10757）")
+        cs = int(s[-2:])
+        sec = int(s[-4:-2])
+        mins = int(s[:-4]) if len(s) > 4 else 0
+        if sec >= 60:
+            raise ValueError(f"秒数不能大于等于 60: '{raw}'")
+        return (mins * 60 + sec) * 1000 + cs * 10
+
+    # Standard mm:ss.cc, mm:ss:cc (3 colon parts -> min:sec:centisec), or ss.cc
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) == 2:
+            mins_s, sec_s = parts
+            if not re.fullmatch(r"\d+", mins_s):
+                raise ValueError(f"时间格式无效: '{raw}'")
+            mins = int(mins_s)
+        elif len(parts) == 3:
+            # In swimming, xx:xx:xx means minutes:seconds:centiseconds (e.g., 1:07:57 -> 1:07.57)
+            mins_s, sec_part, frac_part = parts
+            if not (re.fullmatch(r"\d+", mins_s) and re.fullmatch(r"\d+", sec_part) and re.fullmatch(r"\d+", frac_part)):
+                raise ValueError(f"时间格式无效: '{raw}'")
+            mins = int(mins_s)
+            sec_s = f"{sec_part}.{frac_part}"
+        else:
+            raise ValueError(f"时间格式无效: '{raw}'")
+    else:
+        mins = 0
+        sec_s = s
+
+    m = re.fullmatch(r"(\d+)(?:\.(\d+))?", sec_s)
+    if not m:
+        raise ValueError(f"时间格式无效: '{raw}'")
+    sec = int(m.group(1))
+    frac = m.group(2) or "0"
+    if mins > 0 and sec >= 60:
+        raise ValueError(f"秒数不能大于等于 60: '{raw}'")
+    if len(frac) == 1:
+        ms_frac = int(frac) * 100
+    elif len(frac) == 2:
+        ms_frac = int(frac) * 10
+    else:
+        ms_frac = int(round(float("0." + frac) * 1000))
+    return (mins * 60 + sec) * 1000 + ms_frac
+
+
+def format_ms_to_time(ms: Optional[int], always_minutes: bool = False) -> str:
+    """Format milliseconds: < 1 min -> '25.37'; >= 1 min -> '1:07.57'."""
+    if ms is None:
+        return ""
+    total_cs = int(round(ms / 10.0))
+    cs = total_cs % 100
+    total_sec = total_cs // 100
+    sec = total_sec % 60
+    mins = total_sec // 60
+    if always_minutes or mins > 0:
+        return f"{mins}:{sec:02d}.{cs:02d}"
+    return f"{sec}.{cs:02d}"
+
+
+def compute_hand_watches_ms(
+    w1: Optional[int], w2: Optional[int], w3: Optional[int]
+) -> Optional[int]:
+    """FINA/Chinese hand-timing rule: 3 watches -> median; 2 watches -> average rounded to 0.01s; 1 -> value."""
+    valid = sorted([w for w in (w1, w2, w3) if w is not None])
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0]
+    if len(valid) == 2:
+        avg = (valid[0] + valid[1]) / 2.0
+        return int(round(avg / 10.0)) * 10
+    return valid[1]
+
+
+def recalculate_event_results(db: Session, meet: Meet, event_id: int) -> None:
+    """Recompute heat_rank, overall_rank, ties, points, penalties, and remarks for one event."""
+    cfg = parse_meet_config(meet.config_json)
+    event = db.query(Event).filter(Event.id == event_id, Event.meet_id == meet.id).first()
+    if not event:
+        return
+
+    lanes: List[LaneAssignment] = (
+        db.query(LaneAssignment)
+        .filter(LaneAssignment.meet_id == meet.id, LaneAssignment.event_id == event_id)
+        .all()
+    )
+    if not lanes:
+        return
+
+    entry_map: Dict[int, Entry] = {
+        e.id: e
+        for e in db.query(Entry).filter(Entry.meet_id == meet.id, Entry.event_id == event_id).all()
+    }
+
+    points_table: List[float] = [float(x) for x in cfg.get("points_table", [9, 7, 6, 5, 4, 3, 2, 1])]
+    admission_count: int = int(cfg.get("admission_count", 8))
+    decrement_admission: bool = bool(cfg.get("decrement_admission", False))
+    decrement_delta: int = int(cfg.get("decrement_delta", 1))
+    unexcused_penalty: float = abs(float(cfg.get("unexcused_dns_penalty", 2.0)))
+
+    if event.points_multiplier is not None:
+        multiplier = float(event.points_multiplier)
+    elif event.is_relay:
+        multiplier = float(cfg.get("relay_multiplier", 2.0))
+    else:
+        multiplier = 1.0
+
+    official_entries_count = 0
+    for la in lanes:
+        entry = entry_map.get(la.entry_id)
+        is_exh = bool(entry.is_exhibition) if entry else False
+        if not is_exh:
+            official_entries_count += 1
+        la.heat_rank = None
+        la.overall_rank = None
+        la.is_tied = False
+        la.points = 0.0
+        la.penalty_points = 0.0
+        la.record_bonus = 0.0
+        la.grade_bonus = 0.0
+
+        # Auto-format time string
+        if la.result_time_ms is not None and la.status == "OK":
+            la.result_time_str = format_ms_to_time(la.result_time_ms)
+        elif la.status != "OK":
+            la.result_time_ms = None
+            la.result_time_str = ""
+
+        # Remarks & status handling
+        custom_note = (la.dq_reason or "").strip()
+        if la.status == "DNS":
+            la.remark = "测试/DNS" if is_exh else "DNS"
+        elif la.status == "DNS_UNEXCUSED" and not is_exh:
+            la.penalty_points = -unexcused_penalty
+            la.remark = f"无故弃权(-{unexcused_penalty:g}分)" if unexcused_penalty > 0 else "DNS"
+        elif la.status == "DNS_EXCUSED":
+            la.remark = "测试/DNS" if is_exh else "DNS(请假)"
+        elif la.status == "DNF":
+            la.remark = "测试/DNF" if is_exh else "DNF"
+        elif la.status == "DSQ":
+            base = f"DSQ({custom_note})" if custom_note else "DSQ"
+            la.remark = f"测试/{base}" if is_exh else base
+        elif la.status == "OTHER":
+            note_txt = custom_note or "其他"
+            la.remark = f"测试/{note_txt}" if is_exh else note_txt
+        elif la.status == "DQ_IMPERSONATION":
+            la.remark = "冒名顶替(取消成绩及团体总分)"
+            if entry:
+                unit = db.query(Unit).filter(Unit.id == entry.unit_id).first()
+                if unit:
+                    unit.disqualified_team = True
+                    unit.disqualified_reason = f"冒名顶替（{event.gender}{event.name}）"
+        else:
+            if is_exh:
+                la.remark = f"测试/{custom_note}" if custom_note else "测试"
+            else:
+                la.remark = custom_note
+
+    effective_admission = admission_count
+    if decrement_admission and official_entries_count <= admission_count:
+        effective_admission = max(0, official_entries_count - decrement_delta)
+
+    # 1. Heat ranking (per heat_id, official OK swimmers only)
+    by_heat: Dict[int, List[LaneAssignment]] = defaultdict(list)
+    for la in lanes:
+        entry = entry_map.get(la.entry_id)
+        if entry and not entry.is_exhibition and la.status == "OK" and la.result_time_ms is not None:
+            by_heat[la.heat_id].append(la)
+
+    for hid, h_lanes in by_heat.items():
+        h_lanes.sort(key=lambda x: x.result_time_ms)
+        idx = 0
+        while idx < len(h_lanes):
+            j = idx
+            while j < len(h_lanes) and h_lanes[j].result_time_ms == h_lanes[idx].result_time_ms:
+                j += 1
+            rank = idx + 1
+            for k in range(idx, j):
+                h_lanes[k].heat_rank = rank
+            idx = j
+
+    # 2. Overall ranking & points (official OK swimmers across all heats)
+    official_ok = [
+        la
+        for la in lanes
+        if (entry_map.get(la.entry_id) and not entry_map[la.entry_id].is_exhibition)
+        and la.status == "OK"
+        and la.result_time_ms is not None
+    ]
+    official_ok.sort(key=lambda x: x.result_time_ms)
+
+    idx = 0
+    while idx < len(official_ok):
+        j = idx
+        while j < len(official_ok) and official_ok[j].result_time_ms == official_ok[idx].result_time_ms:
+            j += 1
+        rank = idx + 1
+        tie_count = j - idx
+        pts_sum = 0.0
+        for pos in range(rank, rank + tie_count):
+            if pos <= effective_admission and pos <= len(points_table):
+                pts_sum += points_table[pos - 1]
+        avg_pts = round((pts_sum / tie_count) * multiplier, 2) if tie_count > 0 else 0.0
+
+        for k in range(idx, j):
+            official_ok[k].overall_rank = rank
+            official_ok[k].is_tied = tie_count > 1
+            official_ok[k].points = avg_pts
+        idx = j
+
+    # Update heat & event completion status
+    all_heats = db.query(Heat).filter(Heat.meet_id == meet.id, Heat.event_id == event_id).all()
+    lanes_by_heat = defaultdict(list)
+    for la in lanes:
+        lanes_by_heat[la.heat_id].append(la)
+    for h in all_heats:
+        hl = lanes_by_heat.get(h.id, [])
+        if hl and all(x.status != "PENDING" for x in hl):
+            h.status = "finished"
+        elif any(x.status != "PENDING" for x in hl):
+            h.status = "in_progress"
+        else:
+            h.status = "scheduled"
+
+    if lanes and all(x.status != "PENDING" for x in lanes):
+        if event.status != "cancelled":
+            event.status = "completed"
+    elif event.status == "completed":
+        event.status = "active"
+
+    db.flush()
+
+
+def recalculate_all_meet_results(db: Session, meet: Meet) -> None:
+    events = db.query(Event).filter(Event.meet_id == meet.id).all()
+    for ev in events:
+        recalculate_event_results(db, meet, ev.id)
+    db.commit()
+
+
+def compute_team_standings(db: Session, meet: Meet) -> List[Dict[str, Any]]:
+    """
+    Compute team totals, men/women breakdown, manual adjustments (base_score),
+    and tie-breakers (by 1st places, 2nd places...).
+    Units with total_points <= 0 get rank = None (displayed as '-').
+    """
+    units = db.query(Unit).filter(Unit.meet_id == meet.id).order_by(Unit.sort_order, Unit.id).all()
+    events = {e.id: e for e in db.query(Event).filter(Event.meet_id == meet.id).all()}
+    entries = {e.id: e for e in db.query(Entry).filter(Entry.meet_id == meet.id).all()}
+    athletes = {a.id: a for a in db.query(Athlete).filter(Athlete.meet_id == meet.id).all()}
+    lanes = db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet.id).all()
+
+    stats: Dict[int, Dict[str, Any]] = {}
+    for u in units:
+        stats[u.id] = {
+            "unit_id": u.id,
+            "unit_name": u.name,
+            "short_name": u.short_name or u.name,
+            "men_points": 0.0,
+            "women_points": 0.0,
+            "mixed_points": 0.0,
+            "base_score": float(u.base_score or 0.0),
+            "record_bonus": 0.0,
+            "grade_bonus": 0.0,
+            "penalty_points": 0.0,
+            "penalties_detail": [],
+            "raw_total": 0.0,
+            "total_points": 0.0,
+            "disqualified_team": bool(u.disqualified_team),
+            "disqualified_reason": u.disqualified_reason or "",
+            "place_counts": [0] * 8,
+            "rank": None,
+        }
+
+    for la in lanes:
+        entry = entries.get(la.entry_id)
+        ev = events.get(la.event_id)
+        if not entry or not ev or entry.unit_id not in stats:
+            continue
+        if entry.is_exhibition:
+            continue
+
+        st = stats[entry.unit_id]
+        pts = float(la.points or 0.0)
+        if ev.gender == "男":
+            st["men_points"] = round(st["men_points"] + pts, 2)
+        elif ev.gender == "女":
+            st["women_points"] = round(st["women_points"] + pts, 2)
+        else:
+            st["mixed_points"] = round(st["mixed_points"] + pts, 2)
+
+        st["record_bonus"] = round(st["record_bonus"] + float(la.record_bonus or 0.0), 2)
+        st["grade_bonus"] = round(st["grade_bonus"] + float(la.grade_bonus or 0.0), 2)
+
+        if la.penalty_points and la.penalty_points != 0:
+            st["penalty_points"] = round(st["penalty_points"] + float(la.penalty_points), 2)
+            who = entry.relay_team_label if entry.is_relay_team else (
+                athletes[entry.athlete_id].name if entry.athlete_id in athletes else ""
+            )
+            st["penalties_detail"].append({
+                "event_name": f"{ev.gender}{ev.name}",
+                "athlete_name": who,
+                "points": float(la.penalty_points),
+                "reason": la.remark or "无故弃权",
+            })
+
+        if la.overall_rank and 1 <= la.overall_rank <= 8:
+            st["place_counts"][la.overall_rank - 1] += 1
+
+    scored = []
+    zero_or_neg = []
+    disqualified = []
+    for st in stats.values():
+        raw_total = round(
+            st["men_points"]
+            + st["women_points"]
+            + st["mixed_points"]
+            + st["base_score"]
+            + st["record_bonus"]
+            + st["grade_bonus"]
+            + st["penalty_points"],
+            2,
+        )
+        st["raw_total"] = raw_total
+        if st["disqualified_team"]:
+            st["total_points"] = 0.0
+            disqualified.append(st)
+        else:
+            st["total_points"] = raw_total
+            if raw_total > 0:
+                scored.append(st)
+            else:
+                zero_or_neg.append(st)
+
+    def sort_key(s: Dict[str, Any]) -> Tuple:
+        return (s["total_points"],) + tuple(s["place_counts"])
+
+    scored.sort(key=sort_key, reverse=True)
+
+    idx = 0
+    while idx < len(scored):
+        j = idx
+        while j < len(scored) and sort_key(scored[j]) == sort_key(scored[idx]):
+            j += 1
+        rank = idx + 1
+        for k in range(idx, j):
+            scored[k]["rank"] = rank
+        idx = j
+
+    zero_or_neg.sort(key=lambda s: (-s["total_points"], s["unit_name"]))
+    for z in zero_or_neg:
+        z["rank"] = None
+    for d in disqualified:
+        d["rank"] = None
+
+    return scored + zero_or_neg + disqualified
+
+
+def compute_medal_table(db: Session, meet: Meet) -> List[Dict[str, Any]]:
+    units = db.query(Unit).filter(Unit.meet_id == meet.id).order_by(Unit.sort_order, Unit.id).all()
+    events = {e.id: e for e in db.query(Event).filter(Event.meet_id == meet.id).all()}
+    entries = {e.id: e for e in db.query(Entry).filter(Entry.meet_id == meet.id).all()}
+    lanes = db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet.id).all()
+
+    medals: Dict[int, Dict[str, Any]] = {}
+    for u in units:
+        medals[u.id] = {
+            "unit_id": u.id,
+            "unit_name": u.name,
+            "short_name": u.short_name or u.name,
+            "gold": 0,
+            "silver": 0,
+            "bronze": 0,
+            "men_gold": 0,
+            "men_silver": 0,
+            "men_bronze": 0,
+            "women_gold": 0,
+            "women_silver": 0,
+            "women_bronze": 0,
+            "total": 0,
+            "rank": None,
+        }
+
+    for la in lanes:
+        entry = entries.get(la.entry_id)
+        ev = events.get(la.event_id)
+        if not entry or not ev or entry.is_exhibition or entry.unit_id not in medals:
+            continue
+        if la.overall_rank not in (1, 2, 3):
+            continue
+        m = medals[entry.unit_id]
+        if la.overall_rank == 1:
+            m["gold"] += 1
+            if ev.gender == "男":
+                m["men_gold"] += 1
+            elif ev.gender == "女":
+                m["women_gold"] += 1
+        elif la.overall_rank == 2:
+            m["silver"] += 1
+            if ev.gender == "男":
+                m["men_silver"] += 1
+            elif ev.gender == "女":
+                m["women_silver"] += 1
+        elif la.overall_rank == 3:
+            m["bronze"] += 1
+            if ev.gender == "男":
+                m["men_bronze"] += 1
+            elif ev.gender == "女":
+                m["women_bronze"] += 1
+        m["total"] += 1
+
+    has_medals = [r for r in medals.values() if r["total"] > 0]
+    no_medals = [r for r in medals.values() if r["total"] == 0]
+    has_medals.sort(key=lambda r: (r["gold"], r["silver"], r["bronze"], r["total"]), reverse=True)
+    idx = 0
+    while idx < len(has_medals):
+        j = idx
+        key = (has_medals[idx]["gold"], has_medals[idx]["silver"], has_medals[idx]["bronze"])
+        while j < len(has_medals) and (has_medals[j]["gold"], has_medals[j]["silver"], has_medals[j]["bronze"]) == key:
+            j += 1
+        for k in range(idx, j):
+            has_medals[k]["rank"] = idx + 1
+        idx = j
+    for r in no_medals:
+        r["rank"] = None
+    return has_medals + no_medals
+
+
+def get_event_ranked_results(db: Session, meet: Meet, event_id: int) -> Dict[str, Any]:
+    """Return full ranked result list for a single event (for bulletin, results book, certificates)."""
+    ev = db.query(Event).filter(Event.id == event_id, Event.meet_id == meet.id).first()
+    if not ev:
+        return {}
+    units = {u.id: u for u in db.query(Unit).filter(Unit.meet_id == meet.id).all()}
+    athletes = {a.id: a for a in db.query(Athlete).filter(Athlete.meet_id == meet.id).all()}
+    entries = {e.id: e for e in db.query(Entry).filter(Entry.meet_id == meet.id, Entry.event_id == event_id).all()}
+    heats = {h.id: h for h in db.query(Heat).filter(Heat.meet_id == meet.id).all()}
+    lanes = (
+        db.query(LaneAssignment)
+        .filter(LaneAssignment.meet_id == meet.id, LaneAssignment.event_id == event_id)
+        .all()
+    )
+
+    items = []
+    for la in lanes:
+        entry = entries.get(la.entry_id)
+        if not entry:
+            continue
+        unit = units.get(entry.unit_id)
+        athlete = athletes.get(entry.athlete_id) if entry.athlete_id else None
+        heat = heats.get(la.heat_id)
+        relay_members = []
+        if entry.is_relay_team:
+            try:
+                relay_members = json.loads(entry.relay_members_json or "[]")
+            except Exception:
+                relay_members = []
+        display_name = (
+            entry.relay_team_label
+            if entry.is_relay_team
+            else (athlete.name if athlete else "")
+        )
+        items.append({
+            "lane_id": la.id,
+            "entry_id": entry.id,
+            "heat_no": heat.heat_no if heat else 0,
+            "lane_no": la.lane_no,
+            "athlete_id": athlete.id if athlete else None,
+            "student_id": athlete.student_id if athlete else "",
+            "bib_number": athlete.bib_number if athlete else "",
+            "name": display_name,
+            "relay_members": relay_members,
+            "is_relay_team": entry.is_relay_team,
+            "unit_id": entry.unit_id,
+            "unit_name": unit.name if unit else "",
+            "unit_short_name": (unit.short_name or unit.name) if unit else "",
+            "is_exhibition": bool(entry.is_exhibition),
+            "status": la.status,
+            "result_time_ms": la.result_time_ms,
+            "result_time_str": la.result_time_str or "",
+            "heat_rank": la.heat_rank,
+            "overall_rank": la.overall_rank,
+            "is_tied": bool(la.is_tied),
+            "points": float(la.points or 0.0),
+            "penalty_points": float(la.penalty_points or 0.0),
+            "remark": la.remark or "",
+        })
+
+    def sort_key(it):
+        if it["status"] == "OK" and not it["is_exhibition"]:
+            return (0, it["overall_rank"] or 9999, it["result_time_ms"] or 99999999, it["heat_no"], it["lane_no"])
+        if it["status"] == "OK" and it["is_exhibition"]:
+            return (1, 0, it["result_time_ms"] or 99999999, it["heat_no"], it["lane_no"])
+        if it["status"] != "PENDING" and not it["is_exhibition"]:
+            return (2, 0, 0, it["heat_no"], it["lane_no"])
+        if it["status"] != "PENDING" and it["is_exhibition"]:
+            return (3, 0, 0, it["heat_no"], it["lane_no"])
+        return (4, 0, 0, it["heat_no"], it["lane_no"])
+
+    items.sort(key=sort_key)
+
+    return {
+        "event_id": ev.id,
+        "event_no": ev.event_no,
+        "name": ev.name,
+        "gender": ev.gender,
+        "full_name": f"{ev.gender}子{ev.name}" if ev.gender in ("男", "女") else ev.name,
+        "round_type": ev.round_type,
+        "is_relay": ev.is_relay,
+        "status": ev.status,
+        "session_label": ev.session_label or "",
+        "items": items,
+    }
+
+
+def get_awards_list(db: Session, meet: Meet, max_rank: int = 8) -> Dict[str, Any]:
+    """Collect all award recipients (individual top N, relay top N, team top N) for certificates & Zongce export."""
+    cfg = parse_meet_config(meet.config_json)
+    limit = max_rank or int(cfg.get("admission_count", 8))
+
+    events = (
+        db.query(Event)
+        .filter(Event.meet_id == meet.id, Event.status != "cancelled")
+        .order_by(Event.sort_order, Event.event_no)
+        .all()
+    )
+    individual_awards = []
+    relay_awards = []
+
+    for ev in events:
+        res = get_event_ranked_results(db, meet, ev.id)
+        for it in res.get("items", []):
+            if it["is_exhibition"] or not it["overall_rank"] or it["overall_rank"] > limit:
+                continue
+            award = {
+                "award_type": "relay" if ev.is_relay else "individual",
+                "event_no": ev.event_no,
+                "event_name": res["full_name"],
+                "round_type": ev.round_type,
+                "rank": it["overall_rank"],
+                "rank_label": f"第{it['overall_rank']}名",
+                "name": it["name"],
+                "student_id": it["student_id"],
+                "unit_name": it["unit_name"],
+                "relay_members": it["relay_members"],
+                "result_time_str": it["result_time_str"],
+                "points": it["points"],
+            }
+            if ev.is_relay:
+                relay_awards.append(award)
+            else:
+                individual_awards.append(award)
+
+    standings = compute_team_standings(db, meet)
+    team_awards = []
+    for st in standings:
+        if not st["disqualified_team"] and st["rank"] and st["rank"] <= limit and st["total_points"] > 0:
+            team_awards.append({
+                "award_type": "team",
+                "rank": st["rank"],
+                "rank_label": f"第{st['rank']}名",
+                "unit_name": st["unit_name"],
+                "men_points": st["men_points"],
+                "women_points": st["women_points"],
+                "total_points": st["total_points"],
+            })
+
+    return {
+        "meet_name": meet.name,
+        "individual_awards": individual_awards,
+        "relay_awards": relay_awards,
+        "team_awards": team_awards,
+    }
