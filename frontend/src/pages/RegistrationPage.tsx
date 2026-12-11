@@ -427,7 +427,7 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
                         }`}
                       >
                         <div className="font-semibold text-slate-800">
-                          {es.event_no}. {es.gender}子{es.name}
+                          {es.event_no}. {es.gender === '男' || es.gender === '女' ? `${es.gender}子${es.name}` : es.name}
                         </div>
                         <div className="mt-1 flex items-center justify-between text-[11px]">
                           <span className={es.under_min ? 'text-rose-700 font-bold' : 'text-slate-600'}>
@@ -913,7 +913,17 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
                 <label className="block text-xs font-semibold text-slate-600 mb-1">性别</label>
                 <select
                   value={editAth.gender}
-                  onChange={(e) => setEditAth({ ...editAth, gender: e.target.value })}
+                  onChange={(e) => {
+                    const nextGender = e.target.value;
+                    const validIds = new Set(
+                      indEvents.filter((ev) => ev.gender === nextGender || ev.gender === '混合').map((ev) => ev.id)
+                    );
+                    setEditAth({
+                      ...editAth,
+                      gender: nextGender,
+                      event_ids: (editAth.event_ids || []).filter((id: number) => validIds.has(id)),
+                    });
+                  }}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 >
                   <option value="男">男</option>

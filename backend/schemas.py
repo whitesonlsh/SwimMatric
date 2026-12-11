@@ -5,17 +5,35 @@ from pydantic import BaseModel, Field
 from backend.models import DEFAULT_MEET_CONFIG
 
 
+def format_event_full_name(gender: str, name: str) -> str:
+    return f"{gender}子{name}" if gender in ("男", "女") else name
+
+
+def merge_meet_config_dict(base_cfg: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    for k, v in patch.items():
+        if k == "certificate_layout" and isinstance(v, dict):
+            for ck, cv in v.items():
+                if ck == "fields" and isinstance(cv, dict):
+                    base_cfg["certificate_layout"].setdefault("fields", {})
+                    for fk, fv in cv.items():
+                        if isinstance(fv, dict) and fk in base_cfg["certificate_layout"]["fields"]:
+                            base_cfg["certificate_layout"]["fields"][fk].update(fv)
+                        else:
+                            base_cfg["certificate_layout"]["fields"][fk] = fv
+                else:
+                    base_cfg["certificate_layout"][ck] = cv
+        else:
+            base_cfg[k] = v
+    return base_cfg
+
+
 def parse_meet_config(config_json: Optional[str]) -> Dict[str, Any]:
     cfg = copy.deepcopy(DEFAULT_MEET_CONFIG)
     if config_json:
         try:
             loaded = json.loads(config_json)
             if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    if k == "certificate_layout" and isinstance(v, dict):
-                        cfg["certificate_layout"].update(v)
-                    else:
-                        cfg[k] = v
+                merge_meet_config_dict(cfg, loaded)
         except Exception:
             pass
     return cfg
@@ -33,7 +51,7 @@ class MeetCreate(BaseModel):
     session_label: str = ""
     venue: str = ""
     pool_length: int = 50
-    lane_count: int = 8
+    lane_count: int = Field(default=8, ge=3, le=10)
     timing_type: str = "hand"
     regulations_text: str = ""
     config: Optional[Dict[str, Any]] = None
@@ -52,7 +70,7 @@ class MeetUpdate(BaseModel):
     session_label: Optional[str] = None
     venue: Optional[str] = None
     pool_length: Optional[int] = None
-    lane_count: Optional[int] = None
+    lane_count: Optional[int] = Field(default=None, ge=3, le=10)
     timing_type: Optional[str] = None
     regulations_text: Optional[str] = None
     config: Optional[Dict[str, Any]] = None

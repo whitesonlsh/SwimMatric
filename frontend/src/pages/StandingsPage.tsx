@@ -207,15 +207,24 @@ export const StandingsPage: React.FC<Props> = ({ meet, onOpenPrint, onToast }) =
                     <td className="py-2 px-2 font-bold text-slate-800">
                       {row.event_no}. {row.full_name}
                     </td>
-                    {[0, 1, 2, 3, 4, 5, 6, 7].map((idx) => {
-                      const it = row.top8[idx];
+                    {[1, 2, 3, 4, 5, 6, 7, 8].map((rankNo) => {
+                      const bucket = (row.top8 || []).filter((x: any) => x.overall_rank === rankNo);
                       return (
-                        <td key={idx} className="py-2 px-1.5 text-center border-l border-slate-100">
-                          {it ? (
-                            <div>
-                              <div className="font-semibold text-slate-900">{it.name}</div>
-                              <div className="text-[10px] text-slate-500">{it.unit_short_name}</div>
-                              <div className="font-mono text-[11px] text-sky-800">{it.result_time_str}</div>
+                        <td key={rankNo} className="py-2 px-1.5 text-center border-l border-slate-100 align-middle">
+                          {bucket.length > 0 ? (
+                            <div className="space-y-1.5">
+                              {bucket.map((it: any) => (
+                                <div key={it.lane_id}>
+                                  <div className="font-semibold text-slate-900">
+                                    {it.name}
+                                    {bucket.length > 1 && (
+                                      <span className="text-[10px] text-amber-700 font-normal ml-0.5">(并)</span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500">{it.unit_short_name}</div>
+                                  <div className="font-mono text-[11px] text-sky-800">{it.result_time_str}</div>
+                                </div>
+                              ))}
                             </div>
                           ) : (
                             <span className="text-slate-300">-</span>

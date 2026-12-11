@@ -15,6 +15,7 @@ from backend.schemas import (
     ImportCommitRequest,
     UnitCreate,
     UnitUpdate,
+    format_event_full_name,
 )
 from backend.services.conflicts import compute_multi_event_conflicts
 from backend.services.importer import (
@@ -23,7 +24,7 @@ from backend.services.importer import (
     preview_and_audit_workbooks,
     scan_local_folder_files,
 )
-from backend.services.scoring import parse_time_to_ms, recalculate_all_meet_results
+from backend.services.scoring import parse_time_to_ms, recalculate_all_meet_results, recalculate_event_results
 
 router = APIRouter(prefix="/api", tags=["entries"])
 
@@ -91,26 +92,50 @@ def delete_unit(meet_id: int, unit_id: int, db: Session = Depends(get_db)):
     u = db.query(Unit).filter(Unit.id == unit_id, Unit.meet_id == meet_id).first()
     if not u:
         raise HTTPException(404, "单位不存在")
+    meet = db.query(Meet).filter(Meet.id == meet_id).first()
     db.delete(u)
-    db.commit()
+    db.flush()
+    if meet:
+        recalculate_all_meet_results(db, meet)
+    else:
+        db.commit()
     return {"deleted": True}
 
 
 @router.post("/meets/{meet_id}/units/auto-bibs")
 def auto_assign_bibs(meet_id: int, db: Session = Depends(get_db)):
-    """Auto-assign sequential athlete bib numbers grouped by unit (Suomei 号码分配 parity)."""
+    """Auto-assign unique sequential athlete bib numbers grouped by unit (collision-free even for >50 athletes/unit)."""
     units = db.query(Unit).filter(Unit.meet_id == meet_id).order_by(Unit.sort_order, Unit.id).all()
-    assigned = 0
-    for ui, u in enumerate(units, 1):
-        prefix = ui * 100
+    aths_by_u = {}
+    max_men = 0
+    max_women = 0
+    for u in units:
         aths = db.query(Athlete).filter(Athlete.meet_id == meet_id, Athlete.unit_id == u.id).order_by(Athlete.gender, Athlete.id).all()
         men = [a for a in aths if a.gender == "男"]
-        women = [a for a in aths if a.gender == "女"]
+        women = [a for a in aths if a.gender != "男"]
+        aths_by_u[u.id] = (men, women)
+        max_men = max(max_men, len(men))
+        max_women = max(max_women, len(women))
+
+    # Preserve classic 4-digit Suomei numbering (0101 / 0151) when teams fit <=50 men & <=49 women; auto-expand stride otherwise
+    if max_men <= 50 and max_women <= 49 and len(units) < 100:
+        half_stride = 50
+        unit_stride = 100
+        width = 4
+    else:
+        half_stride = max(50, ((max(max_men, max_women) + 10) // 10) * 10)
+        unit_stride = half_stride * 2
+        width = max(4, len(str((len(units) + 1) * unit_stride)))
+
+    assigned = 0
+    for ui, u in enumerate(units, 1):
+        prefix = ui * unit_stride
+        men, women = aths_by_u[u.id]
         for i, a in enumerate(men, 1):
-            a.bib_number = f"{prefix + i:04d}"
+            a.bib_number = f"{prefix + i:0{width}d}"
             assigned += 1
         for i, a in enumerate(women, 1):
-            a.bib_number = f"{prefix + 50 + i:04d}"
+            a.bib_number = f"{prefix + half_stride + i:0{width}d}"
             assigned += 1
         if men:
             u.bib_start_m = men[0].bib_number
@@ -183,6 +208,28 @@ def list_athletes(meet_id: int, db: Session = Depends(get_db)):
     ]
 
 
+def _sync_athlete_in_relay_entries(db: Session, meet_id: int, ath: Athlete, remove: bool = False) -> None:
+    relays = db.query(Entry).filter(Entry.meet_id == meet_id, Entry.is_relay_team == True).all()  # noqa: E712
+    for rent in relays:
+        try:
+            members = json.loads(rent.relay_members_json or "[]")
+        except Exception:
+            continue
+        changed = False
+        new_members = []
+        for m in members:
+            if m.get("athlete_id") == ath.id:
+                changed = True
+                if not remove:
+                    new_members.append({**m, "name": ath.name, "student_id": ath.student_id})
+            else:
+                new_members.append(m)
+        if changed:
+            for idx, m in enumerate(new_members, 1):
+                m["leg"] = idx
+            rent.relay_members_json = json.dumps(new_members, ensure_ascii=False)
+
+
 @router.post("/meets/{meet_id}/athletes")
 def create_athlete(meet_id: int, payload: AthleteCreate, db: Session = Depends(get_db)):
     data = payload.model_dump()
@@ -197,7 +244,7 @@ def create_athlete(meet_id: int, payload: AthleteCreate, db: Session = Depends(g
 
     for eid in event_ids:
         ev = db.query(Event).filter(Event.id == eid, Event.meet_id == meet_id).first()
-        if ev and not ev.is_relay:
+        if ev and not ev.is_relay and ev.gender in (ath.gender, "混合"):
             db.add(Entry(
                 meet_id=meet_id,
                 event_id=ev.id,
@@ -218,21 +265,36 @@ def update_athlete(meet_id: int, athlete_id: int, payload: AthleteUpdate, db: Se
     ath = db.query(Athlete).filter(Athlete.id == athlete_id, Athlete.meet_id == meet_id).first()
     if not ath:
         raise HTTPException(404, "运动员不存在")
+    meet = db.query(Meet).filter(Meet.id == meet_id).first()
     data = payload.model_dump(exclude_unset=True)
     event_ids = data.pop("event_ids", None)
+    old_exh = bool(ath.is_exhibition)
     for k, v in data.items():
         setattr(ath, k, v)
     db.flush()
 
-    # Sync exhibition/unit flags to existing individual entries
+    _sync_athlete_in_relay_entries(db, meet_id, ath, remove=False)
+
+    # Sync exhibition/unit flags to existing individual entries & filter incompatible gender events
     cur_entries = db.query(Entry).filter(
         Entry.meet_id == meet_id,
         Entry.athlete_id == ath.id,
         Entry.is_relay_team == False,  # noqa: E712
     ).all()
-    for e in cur_entries:
+    ev_map = {e.id: e for e in db.query(Event).filter(Event.meet_id == meet_id).all()}
+    affected_event_ids = set()
+
+    for e in list(cur_entries):
+        ev_obj = ev_map.get(e.event_id)
+        if ev_obj and ev_obj.gender not in (ath.gender, "混合"):
+            affected_event_ids.add(e.event_id)
+            db.delete(e)
+            cur_entries.remove(e)
+            continue
         e.unit_id = ath.unit_id
         e.group_id = ath.group_id
+        if bool(e.is_exhibition) != bool(ath.is_exhibition) or old_exh != bool(ath.is_exhibition):
+            affected_event_ids.add(e.event_id)
         e.is_exhibition = ath.is_exhibition
 
     if event_ids is not None:
@@ -240,11 +302,12 @@ def update_athlete(meet_id: int, athlete_id: int, payload: AthleteUpdate, db: Se
         target_set = set(event_ids)
         for eid, ent in cur_ev_map.items():
             if eid not in target_set:
+                affected_event_ids.add(eid)
                 db.delete(ent)
         for eid in target_set:
             if eid not in cur_ev_map:
-                ev = db.query(Event).filter(Event.id == eid, Event.meet_id == meet_id).first()
-                if ev and not ev.is_relay:
+                ev = ev_map.get(eid)
+                if ev and not ev.is_relay and ev.gender in (ath.gender, "混合"):
                     db.add(Entry(
                         meet_id=meet_id,
                         event_id=ev.id,
@@ -256,6 +319,10 @@ def update_athlete(meet_id: int, athlete_id: int, payload: AthleteUpdate, db: Se
                         remark="测试" if ath.is_exhibition else "",
                     ))
 
+    db.flush()
+    if meet and affected_event_ids:
+        for eid in affected_event_ids:
+            recalculate_event_results(db, meet, eid)
     db.commit()
     return {"id": ath.id, "updated": True}
 
@@ -265,7 +332,17 @@ def delete_athlete(meet_id: int, athlete_id: int, db: Session = Depends(get_db))
     ath = db.query(Athlete).filter(Athlete.id == athlete_id, Athlete.meet_id == meet_id).first()
     if not ath:
         raise HTTPException(404, "运动员不存在")
+    meet = db.query(Meet).filter(Meet.id == meet_id).first()
+    affected_eids = {
+        e.event_id
+        for e in db.query(Entry).filter(Entry.meet_id == meet_id, Entry.athlete_id == ath.id).all()
+    }
+    _sync_athlete_in_relay_entries(db, meet_id, ath, remove=True)
     db.delete(ath)
+    db.flush()
+    if meet and affected_eids:
+        for eid in affected_eids:
+            recalculate_event_results(db, meet, eid)
     db.commit()
     return {"deleted": True}
 
@@ -285,7 +362,7 @@ def list_entries(meet_id: int, event_id: int = 0, db: Session = Depends(get_db))
         {
             "id": e.id,
             "event_id": e.event_id,
-            "event_name": f"{events[e.event_id].gender}子{events[e.event_id].name}" if e.event_id in events else "",
+            "event_name": format_event_full_name(events[e.event_id].gender, events[e.event_id].name) if e.event_id in events else "",
             "unit_id": e.unit_id,
             "unit_name": units[e.unit_id].name if e.unit_id in units else "",
             "athlete_id": e.athlete_id,
@@ -355,7 +432,12 @@ def delete_entry(meet_id: int, entry_id: int, db: Session = Depends(get_db)):
     ent = db.query(Entry).filter(Entry.id == entry_id, Entry.meet_id == meet_id).first()
     if not ent:
         raise HTTPException(404, "报名项不存在")
+    meet = db.query(Meet).filter(Meet.id == meet_id).first()
+    eid = ent.event_id
     db.delete(ent)
+    db.flush()
+    if meet:
+        recalculate_event_results(db, meet, eid)
     db.commit()
     return {"deleted": True}
 

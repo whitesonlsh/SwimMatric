@@ -6,7 +6,8 @@ from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import Athlete, Entry, Event, Heat, LaneAssignment, Meet, Unit
-from backend.schemas import CombineEventsRequest, LaneSwapRequest, SeedRequest
+from backend.schemas import CombineEventsRequest, LaneSwapRequest, SeedRequest, format_event_full_name
+from backend.services.scoring import recalculate_event_results
 from backend.services.seeding import combine_events_into_heats, estimate_schedule_times, seed_events
 
 router = APIRouter(prefix="/api", tags=["heats"])
@@ -55,7 +56,7 @@ def get_all_heats(meet_id: int, db: Session = Depends(get_db)):
                     "lane_no": la.lane_no,
                     "entry_id": ent.id,
                     "event_id": la.event_id,
-                    "event_short": f"{lane_ev.gender}{lane_ev.name}" if lane_ev else "",
+                    "event_short": (f"{lane_ev.gender}{lane_ev.name}" if lane_ev.gender in ("男", "女") else lane_ev.name) if lane_ev else "",
                     "athlete_id": ath.id if ath else None,
                     "student_id": ath.student_id if ath else "",
                     "bib_number": ath.bib_number if ath else "",
@@ -83,13 +84,17 @@ def get_all_heats(meet_id: int, db: Session = Depends(get_db)):
                 "status": h.status,
                 "lanes": h_lanes,
             })
-        ev_ent = entries_by_ev.get(ev.id, [])
+        ev_ent = list(entries_by_ev.get(ev.id, []))
+        # Include secondary combined events' entries in combined primary event counts
+        for sec_ev in events:
+            if sec_ev.combined_with_event_id == ev.id:
+                ev_ent.extend(entries_by_ev.get(sec_ev.id, []))
         out_events.append({
             "id": ev.id,
             "event_no": ev.event_no,
             "name": ev.name,
             "gender": ev.gender,
-            "full_name": f"{ev.gender}子{ev.name}" if ev.gender in ("男", "女") else ev.name,
+            "full_name": format_event_full_name(ev.gender, ev.name),
             "round_type": ev.round_type,
             "is_relay": ev.is_relay,
             "status": ev.status,
@@ -134,9 +139,16 @@ def swap_or_move_lane(meet_id: int, payload: LaneSwapRequest, db: Session = Depe
     src = db.query(LaneAssignment).filter(LaneAssignment.id == payload.source_lane_id, LaneAssignment.meet_id == meet_id).first()
     if not src:
         raise HTTPException(404, "源泳道记录不存在")
+    src_heat = db.query(Heat).filter(Heat.id == src.heat_id, Heat.meet_id == meet_id).first()
     target_heat = db.query(Heat).filter(Heat.id == payload.target_heat_id, Heat.meet_id == meet_id).first()
-    if not target_heat:
+    if not target_heat or not src_heat:
         raise HTTPException(404, "目标分组不存在")
+    if src_heat.event_id != target_heat.event_id:
+        raise HTTPException(400, "仅支持在同一项目（或同一并组项目）内调整泳道")
+
+    owner_ev = db.query(Event).filter(Event.id == target_heat.event_id, Event.meet_id == meet_id).first()
+    if owner_ev and owner_ev.heats_locked:
+        raise HTTPException(400, "该项目排道已锁定，请先解锁后再调整泳道")
 
     existing = (
         db.query(LaneAssignment)
@@ -148,7 +160,9 @@ def swap_or_move_lane(meet_id: int, payload: LaneSwapRequest, db: Session = Depe
         .first()
     )
 
+    affected_events = {src.event_id}
     if existing and existing.id != src.id:
+        affected_events.add(existing.event_id)
         old_heat_id, old_lane_no = src.heat_id, src.lane_no
         src.heat_id = payload.target_heat_id
         src.lane_no = payload.target_lane_no
@@ -158,6 +172,9 @@ def swap_or_move_lane(meet_id: int, payload: LaneSwapRequest, db: Session = Depe
         src.heat_id = payload.target_heat_id
         src.lane_no = payload.target_lane_no
 
+    db.flush()
+    for eid in affected_events:
+        recalculate_event_results(db, meet, eid)
     db.commit()
     return {"swapped": True}
 
@@ -168,6 +185,8 @@ def add_empty_heat(meet_id: int, event_id: int, db: Session = Depends(get_db)):
     ev = db.query(Event).filter(Event.id == event_id, Event.meet_id == meet_id).first()
     if not meet or not ev:
         raise HTTPException(404, "项目不存在")
+    if ev.heats_locked:
+        raise HTTPException(400, "该项目排道已锁定，请先解锁后再新增分组")
     max_no = db.query(Heat).filter(Heat.meet_id == meet_id, Heat.event_id == event_id).count()
     h = Heat(meet_id=meet_id, event_id=event_id, round_type=ev.round_type, heat_no=max_no + 1, status="scheduled")
     db.add(h)
@@ -183,6 +202,9 @@ def delete_empty_heat(meet_id: int, heat_id: int, db: Session = Depends(get_db))
     h = db.query(Heat).filter(Heat.id == heat_id, Heat.meet_id == meet_id).first()
     if not meet or not h:
         raise HTTPException(404, "分组不存在")
+    owner_ev = db.query(Event).filter(Event.id == h.event_id, Event.meet_id == meet_id).first()
+    if owner_ev and owner_ev.heats_locked:
+        raise HTTPException(400, "该项目排道已锁定，请先解锁后再删除空组")
     cnt = db.query(LaneAssignment).filter(LaneAssignment.heat_id == heat_id).count()
     if cnt > 0:
         raise HTTPException(400, "该组内仍有运动员，请先将运动员移至其他组后再删除空组")
@@ -219,6 +241,9 @@ def uncombine_event(meet_id: int, event_id: int, db: Session = Depends(get_db)):
     if not ev:
         raise HTTPException(404, "项目不存在")
     primary_id = ev.combined_with_event_id or ev.id
+    primary_ev = db.query(Event).filter(Event.id == primary_id, Event.meet_id == meet_id).first()
+    if (primary_ev and primary_ev.heats_locked) or ev.heats_locked:
+        raise HTTPException(400, "并组项目已锁定，请先解锁后再拆分并组")
     affected = [primary_id] + [
         e.id for e in db.query(Event).filter(Event.meet_id == meet_id, Event.combined_with_event_id == primary_id).all()
     ]

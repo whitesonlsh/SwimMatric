@@ -10,12 +10,12 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from sqlalchemy.orm import Session
 
 from backend.models import Athlete, Entry, Event, Heat, LaneAssignment, Meet, Unit
-from backend.schemas import parse_meet_config
+from backend.schemas import format_event_full_name, parse_meet_config
 from backend.services.scoring import (
     compute_medal_table,
     compute_team_standings,
+    get_all_events_ranked_results,
     get_awards_list,
-    get_event_ranked_results,
 )
 
 
@@ -218,13 +218,16 @@ def export_program_xlsx(db: Session, meet: Meet) -> bytes:
         ev_h = heats_by_ev.get(ev.id, [])
         if not ev_h:
             continue
-        ev_e = entries_by_ev.get(ev.id, [])
+        ev_e = list(entries_by_ev.get(ev.id, []))
+        for sec_ev in events:
+            if sec_ev.combined_with_event_id == ev.id:
+                ev_e.extend(entries_by_ev.get(sec_ev.id, []))
         ulbl = "队" if ev.is_relay else "人"
         ws4.merge_cells(start_row=r, start_column=1, end_row=r, end_column=lane_count + 1)
         title = (
-            f"{ev.event_no}、{ev_h[0].combined_label}"
+            f"{ev.event_no}、{ev_h[0].combined_label}    [{len(ev_e)}{ulbl}/{len(ev_h)}组/取{admission}名]"
             if ev_h[0].is_combined and ev_h[0].combined_label
-            else f"{ev.event_no}、{ev.gender}子{ev.name}  {ev.round_type}    [{len(ev_e)}{ulbl}/{len(ev_h)}组/取{admission}名]"
+            else f"{ev.event_no}、{format_event_full_name(ev.gender, ev.name)}  {ev.round_type}    [{len(ev_e)}{ulbl}/{len(ev_h)}组/取{admission}名]"
         )
         _style_cell(ws4.cell(r, 1, title), font=FONT_SUB, align=ALIGN_LEFT, fill=FILL_HDR)
         r += 1
@@ -246,14 +249,18 @@ def export_program_xlsx(db: Session, meet: Meet) -> bytes:
                 u = unit_map.get(ent.unit_id)
                 u_str = (u.short_name or u.name) if (use_short and u) else (u.name if u else "")
                 fill = FILL_EXH if ent.is_exhibition else None
+                ev_tag = ""
+                if heat.is_combined and la.event_id in event_map:
+                    sev = event_map[la.event_id]
+                    ev_tag = f" [{sev.gender}{sev.name}]" if sev.gender in ("男", "女") else f" [{sev.name}]"
                 if ent.is_relay_team:
                     mems = json.loads(ent.relay_members_json or "[]")
-                    top_txt = (ent.relay_team_label or u_str) + ("(测试)" if ent.is_exhibition else "")
+                    top_txt = (ent.relay_team_label or u_str) + ("(测试)" if ent.is_exhibition else "") + ev_tag
                     bot_txt = " ".join(m.get("name", "") for m in mems[:4])
                 else:
                     ath = athlete_map.get(ent.athlete_id)
                     top_txt = (ath.name if ath else "") + ("(测试)" if ent.is_exhibition else "")
-                    bot_txt = u_str
+                    bot_txt = u_str + ev_tag
                 _style_cell(ws4.cell(r, ln + 1, top_txt), font=FONT_BOLD, fill=fill)
                 _style_cell(ws4.cell(r + 1, ln + 1, bot_txt), font=FONT_BODY, fill=fill)
             r += 2
@@ -306,7 +313,7 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
         _style_cell(ws2.cell(3, ci, h), font=FONT_HDR, fill=FILL_HDR)
     for idx, m in enumerate(medals, 1):
         r = 3 + idx
-        _style_cell(ws2.cell(r, 1, m["rank"]))
+        _style_cell(ws2.cell(r, 1, m["rank"] or "-"))
         _style_cell(ws2.cell(r, 2, m["unit_name"]), align=ALIGN_LEFT)
         _style_cell(ws2.cell(r, 3, m["gold"]), font=FONT_BOLD)
         _style_cell(ws2.cell(r, 4, m["silver"]))
@@ -327,11 +334,12 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
         .order_by(Event.sort_order, Event.event_no)
         .all()
     )
+    res_by_eid = {r["event_id"]: r for r in get_all_events_ranked_results(db, meet, include_cancelled=False)}
     ev_results = []
     unit_ev_pts = defaultdict(lambda: defaultdict(float))
     r = 3
     for ev in events:
-        res = get_event_ranked_results(db, meet, ev.id)
+        res = res_by_eid.get(ev.id, {})
         ev_results.append((ev, res))
         items = res.get("items", [])
         if not items:
@@ -346,7 +354,8 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
             if it["points"]:
                 unit_ev_pts[it["unit_name"]][ev.id] += it["points"]
             fill = FILL_EXH if it["is_exhibition"] else None
-            _style_cell(ws3.cell(r, 1, it["overall_rank"] or ""), font=FONT_BOLD, fill=fill)
+            rk_txt = f"{it['overall_rank']}(并)" if (it["overall_rank"] and it.get("is_tied")) else (it["overall_rank"] or "")
+            _style_cell(ws3.cell(r, 1, rk_txt), font=FONT_BOLD, fill=fill)
             _style_cell(ws3.cell(r, 2, it["name"]), font=FONT_BOLD, fill=fill)
             _style_cell(ws3.cell(r, 3, it["unit_name"]), align=ALIGN_LEFT, fill=fill)
             _style_cell(ws3.cell(r, 4, it["heat_rank"] or ""), fill=fill)
@@ -358,7 +367,7 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
     for col, w in [(1, 8), (2, 16), (3, 28), (4, 8), (5, 12), (6, 8), (7, 18)]:
         ws3.column_dimensions[get_column_letter(col)].width = w
 
-    # 4. 项目名次表 (Top-8 horizontal matrix matching 2025 reference)
+    # 4. 项目名次表 (Top-8 horizontal matrix bucketed by actual rank 1..8)
     ws4 = wb.create_sheet("项目名次表")
     ws4.merge_cells("A1:J1")
     ws4["A1"] = f"{meet.name} — 比赛项目(名次)统计表"
@@ -367,20 +376,30 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
         _style_cell(ws4.cell(3, ci, h), font=FONT_HDR, fill=FILL_HDR)
     r = 4
     for ev, res in ev_results:
-        top = [it for it in res.get("items", []) if not it["is_exhibition"] and it["overall_rank"] and it["overall_rank"] <= 8]
+        eff_adm = res.get("effective_admission", 8)
+        by_rank: Dict[int, List[dict]] = defaultdict(list)
+        for it in res.get("items", []):
+            if not it["is_exhibition"] and it["overall_rank"] and 1 <= it["overall_rank"] <= min(8, eff_adm):
+                by_rank[it["overall_rank"]].append(it)
         ws4.merge_cells(start_row=r, start_column=1, end_row=r + 2, end_column=1)
         ws4.merge_cells(start_row=r, start_column=2, end_row=r + 2, end_column=2)
         _style_cell(ws4.cell(r, 1, ev.name), font=FONT_BOLD)
         _style_cell(ws4.cell(r, 2, f"{ev.gender}子" if ev.gender in ("男", "女") else ev.gender))
-        for slot in range(8):
-            if slot < len(top):
-                it = top[slot]
-                _style_cell(ws4.cell(r, 3 + slot, it["name"]), font=FONT_BOLD)
-                _style_cell(ws4.cell(r + 1, 3 + slot, it["unit_short_name"]))
-                _style_cell(ws4.cell(r + 2, 3 + slot, it["result_time_str"]))
+        for rank_no in range(1, 9):
+            col_i = 2 + rank_no
+            bucket = by_rank.get(rank_no, [])
+            if bucket:
+                names_s = " / ".join(it["name"] for it in bucket)
+                if len(bucket) > 1:
+                    names_s += "(并)"
+                units_s = " / ".join(it["unit_short_name"] for it in bucket)
+                times_s = " / ".join(it["result_time_str"] for it in bucket)
+                _style_cell(ws4.cell(r, col_i, names_s), font=FONT_BOLD)
+                _style_cell(ws4.cell(r + 1, col_i, units_s))
+                _style_cell(ws4.cell(r + 2, col_i, times_s))
             else:
                 for dr in range(3):
-                    _style_cell(ws4.cell(r + dr, 3 + slot, ""))
+                    _style_cell(ws4.cell(r + dr, col_i, ""))
         r += 3
     for col, w in [(1, 20), (2, 8)] + [(c, 15) for c in range(3, 11)]:
         ws4.column_dimensions[get_column_letter(col)].width = w
@@ -394,9 +413,11 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
     _style_cell(ws5.cell(3, 2, "参赛单位"), font=FONT_HDR, fill=FILL_HDR)
     _style_cell(ws5.cell(3, 3, "总分"), font=FONT_HDR, fill=FILL_HDR)
     for idx, ev in enumerate(events, 4):
-        _style_cell(ws5.cell(3, idx, f"{ev.gender}{ev.name}"), font=FONT_HDR, fill=FILL_HDR)
+        lbl = f"{ev.gender}{ev.name}" if ev.gender in ("男", "女") else ev.name
+        _style_cell(ws5.cell(3, idx, lbl), font=FONT_HDR, fill=FILL_HDR)
     for ri, s in enumerate(standings, 4):
-        _style_cell(ws5.cell(ri, 1, s["rank"] or "取消"))
+        rk_disp = "取消" if s["disqualified_team"] else (s["rank"] or "-")
+        _style_cell(ws5.cell(ri, 1, rk_disp))
         _style_cell(ws5.cell(ri, 2, s["unit_name"]), align=ALIGN_LEFT)
         _style_cell(ws5.cell(ri, 3, s["total_points"]), font=FONT_BOLD)
         for ci, ev in enumerate(events, 4):
@@ -516,18 +537,25 @@ def export_registration_template_xlsx(db: Session, meet: Meet) -> bytes:
         for ci in range(1, 13):
             _style_cell(ws.cell(r, ci, ""))
 
-    # Event dropdowns from current meet events
+    # Event dropdowns from current meet events (stored on a hidden sheet to avoid Excel's 255-char inline formula limit)
     events = db.query(Event).filter(Event.meet_id == meet.id, Event.status != "cancelled").order_by(Event.sort_order).all()
     men_evs = sorted(set(e.name for e in events if e.gender in ("男", "混合")))
     women_evs = sorted(set(e.name for e in events if e.gender in ("女", "混合")))
-    if men_evs:
-        dv_m = DataValidation(type="list", formula1=f'"{",".join(men_evs)}"', allow_blank=True)
-        ws.add_data_validation(dv_m)
-        dv_m.add("C10:G19")
-    if women_evs:
-        dv_w = DataValidation(type="list", formula1=f'"{",".join(women_evs)}"', allow_blank=True)
-        ws.add_data_validation(dv_w)
-        dv_w.add("C22:G31")
+    if men_evs or women_evs:
+        ws_list = wb.create_sheet("_项目列表")
+        ws_list.sheet_state = "hidden"
+        for idx, nm in enumerate(men_evs, 1):
+            ws_list.cell(idx, 1, nm)
+        for idx, nm in enumerate(women_evs, 1):
+            ws_list.cell(idx, 2, nm)
+        if men_evs:
+            dv_m = DataValidation(type="list", formula1=f"='_项目列表'!$A$1:$A${len(men_evs)}", allow_blank=True)
+            ws.add_data_validation(dv_m)
+            dv_m.add("C10:G19")
+        if women_evs:
+            dv_w = DataValidation(type="list", formula1=f"='_项目列表'!$B$1:$B${len(women_evs)}", allow_blank=True)
+            ws.add_data_validation(dv_w)
+            dv_w.add("C22:G31")
 
     dv_t = DataValidation(type="list", formula1='"比赛,测试"', allow_blank=True)
     ws.add_data_validation(dv_t)

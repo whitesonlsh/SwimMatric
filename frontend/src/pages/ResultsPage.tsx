@@ -12,7 +12,7 @@ import { api } from '../api';
 import { HelpTip } from '../components/HelpTip';
 import { Meet } from '../types';
 import { clearDraft, loadDraft, saveDraft } from '../utils/drafts';
-import { previewFormatTime } from '../utils/time';
+import { previewFormatTime, previewHandWatches } from '../utils/time';
 
 interface Props {
   meet: Meet;
@@ -45,16 +45,19 @@ export const ResultsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
     const d: Record<number, any> = {};
     for (const h of data.heats || []) {
       for (const ln of h.lanes || []) {
-        let uiStatus = ln.status || 'PENDING';
+        const rawStatus = ln.status || 'PENDING';
+        let uiStatus = rawStatus;
         if (uiStatus === 'DNS_EXCUSED' || uiStatus === 'DNS_UNEXCUSED') uiStatus = 'DNS';
         if (uiStatus === 'DNF' || uiStatus === 'DQ_IMPERSONATION') uiStatus = 'OTHER';
         d[ln.lane_id] = {
           lane_id: ln.lane_id,
           result_time_str: ln.result_time_str || '',
+          orig_result_time_str: ln.result_time_str || '',
           watch1_str: ln.watch1_str || '',
           watch2_str: ln.watch2_str || '',
           watch3_str: ln.watch3_str || '',
           status: uiStatus,
+          raw_status: rawStatus,
           remark: ln.dq_reason || (uiStatus === 'OTHER' ? ln.remark : '') || '',
         };
       }
@@ -75,12 +78,28 @@ export const ResultsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
   const loadSheet = async (evId: number) => {
     const data = await api.getEventResults(meet.id, evId);
     setSheet(data);
+    const freshBase = buildDraftsFromSheet(data);
     const savedDraft = loadDraft<Record<number, any>>(draftKeyFor(evId));
     if (savedDraft) {
-      setDrafts(savedDraft);
-      setHasUnsaved(true);
+      const merged: Record<number, any> = { ...freshBase };
+      let matchedCount = 0;
+      for (const [k, v] of Object.entries(savedDraft)) {
+        const lid = Number(k);
+        if (merged[lid]) {
+          merged[lid] = { ...merged[lid], ...(v as any), lane_id: lid };
+          matchedCount += 1;
+        }
+      }
+      if (matchedCount > 0) {
+        setDrafts(merged);
+        setHasUnsaved(true);
+      } else {
+        clearDraft(draftKeyFor(evId));
+        setDrafts(freshBase);
+        setHasUnsaved(false);
+      }
     } else {
-      setDrafts(buildDraftsFromSheet(data));
+      setDrafts(freshBase);
       setHasUnsaved(false);
     }
   };
@@ -125,20 +144,95 @@ export const ResultsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
     });
   };
 
+  const toggleWatchMode = () => {
+    const nextMode = !threeWatchMode;
+    // When switching from 3-watch mode to single mode, backfill computed median into empty result_time_str so unsaved watches carry over
+    if (!nextMode) {
+      setDrafts((prev) => {
+        const next: Record<number, any> = { ...prev };
+        let changed = false;
+        for (const k of Object.keys(next)) {
+          const d = next[Number(k)];
+          if (d && !d.result_time_str?.trim()) {
+            const wp = previewHandWatches(d.watch1_str, d.watch2_str, d.watch3_str);
+            if (wp.formatted && !wp.hasError) {
+              next[Number(k)] = { ...d, result_time_str: wp.formatted, status: 'OK' };
+              changed = true;
+            }
+          }
+        }
+        if (changed && activeEvId) saveDraft(draftKeyFor(activeEvId), next);
+        return next;
+      });
+    }
+    setThreeWatchMode(nextMode);
+  };
+
   const handleSave = async () => {
     if (!activeEvId || !sheet) return;
     setSaving(true);
     try {
-      const payload = Object.values(drafts).map((d: any) => ({
-        lane_id: d.lane_id,
-        result_time_str: threeWatchMode ? null : d.result_time_str || null,
-        watch1_str: threeWatchMode ? d.watch1_str || null : null,
-        watch2_str: threeWatchMode ? d.watch2_str || null : null,
-        watch3_str: threeWatchMode ? d.watch3_str || null : null,
-        status: d.status,
-        dq_reason: d.remark || '',
-        remark: d.remark || '',
-      }));
+      const payload = Object.values(drafts).map((d: any) => {
+        const w1 = d.watch1_str?.trim() || null;
+        const w2 = d.watch2_str?.trim() || null;
+        const w3 = d.watch3_str?.trim() || null;
+        const hasWatches = Boolean(w1 || w2 || w3);
+        const directStr = d.result_time_str?.trim() || null;
+
+        let outDirect: string | null = null;
+        let outW1: string | null = null;
+        let outW2: string | null = null;
+        let outW3: string | null = null;
+
+        if (threeWatchMode) {
+          if (hasWatches) {
+            // Compute from watches
+            outDirect = null;
+            outW1 = w1;
+            outW2 = w2;
+            outW3 = w3;
+          } else {
+            // Preserve previously saved single-mode time on untouched lanes!
+            outDirect = directStr;
+          }
+        } else {
+          outDirect = directStr;
+          if (!outDirect && hasWatches) {
+            outW1 = w1;
+            outW2 = w2;
+            outW3 = w3;
+          } else if (outDirect && outDirect === d.orig_result_time_str && hasWatches) {
+            outW1 = w1;
+            outW2 = w2;
+            outW3 = w3;
+          }
+        }
+
+        // Preserve exact backend sub-status (e.g. DNS_UNEXCUSED / DQ_IMPERSONATION) unless user changed the UI status bucket
+        let submitStatus = d.status;
+        if (
+          d.status === 'DNS' &&
+          (d.raw_status === 'DNS_EXCUSED' || d.raw_status === 'DNS_UNEXCUSED')
+        ) {
+          submitStatus = d.raw_status;
+        } else if (
+          d.status === 'OTHER' &&
+          (d.raw_status === 'DNF' || d.raw_status === 'DQ_IMPERSONATION')
+        ) {
+          submitStatus = d.raw_status;
+        }
+
+        return {
+          lane_id: d.lane_id,
+          result_time_str: outDirect,
+          watch1_str: outW1,
+          watch2_str: outW2,
+          watch3_str: outW3,
+          status: submitStatus,
+          dq_reason: d.remark || '',
+          remark: d.remark || '',
+        };
+      });
       const fresh = await api.saveEventResults(meet.id, activeEvId, payload);
       clearDraft(draftKeyFor(activeEvId));
       setHasUnsaved(false);
@@ -267,7 +361,7 @@ export const ResultsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
 
               <div className="flex flex-wrap items-center gap-2">
                 <button
-                  onClick={() => setThreeWatchMode(!threeWatchMode)}
+                  onClick={toggleWatchMode}
                   className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold cursor-pointer ${
                     threeWatchMode
                       ? 'bg-amber-50 border-amber-300 text-amber-900'
@@ -375,6 +469,9 @@ export const ResultsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                           const dr = drafts[ln.lane_id] || {};
                           const nonFinish = ['DNS', 'DSQ', 'OTHER'].includes(dr.status);
                           const preview = !nonFinish ? previewFormatTime(dr.result_time_str || '') : { formatted: '', error: '' };
+                          const watchesPreview = !nonFinish
+                            ? previewHandWatches(dr.watch1_str, dr.watch2_str, dr.watch3_str)
+                            : { formatted: '', hasError: false };
                           const noteColIdx = threeWatchMode ? 3 : 1;
 
                           return (
@@ -399,26 +496,43 @@ export const ResultsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
 
                               {threeWatchMode ? (
                                 <>
-                                  {(['watch1_str', 'watch2_str', 'watch3_str'] as const).map((wk, wIdx) => (
-                                    <td key={wk} className="py-2 px-1">
-                                      <input
-                                        ref={(el) => { cellRefs.current[`r${rIdx}_c${wIdx}`] = el; }}
-                                        disabled={nonFinish}
-                                        value={dr[wk] || ''}
-                                        onChange={(e) =>
-                                          updateDraft(ln.lane_id, {
-                                            [wk]: e.target.value,
-                                            status: e.target.value.trim() ? 'OK' : dr.status,
-                                          })
-                                        }
-                                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, wIdx)}
-                                        placeholder="2537"
-                                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-sm font-mono text-center disabled:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-300"
-                                      />
-                                    </td>
-                                  ))}
+                                  {(['watch1_str', 'watch2_str', 'watch3_str'] as const).map((wk, wIdx) => {
+                                    const wp = !nonFinish ? previewFormatTime(dr[wk] || '') : { formatted: '', error: '' };
+                                    return (
+                                      <td key={wk} className="py-2 px-1">
+                                        <input
+                                          ref={(el) => { cellRefs.current[`r${rIdx}_c${wIdx}`] = el; }}
+                                          disabled={nonFinish}
+                                          value={dr[wk] || ''}
+                                          onChange={(e) => {
+                                            const nextVal = e.target.value;
+                                            const nextRow = { ...dr, [wk]: nextVal };
+                                            const anyWatch = Boolean(
+                                              nextRow.watch1_str?.trim() ||
+                                                nextRow.watch2_str?.trim() ||
+                                                nextRow.watch3_str?.trim()
+                                            );
+                                            updateDraft(ln.lane_id, {
+                                              [wk]: nextVal,
+                                              status: anyWatch ? 'OK' : dr.result_time_str?.trim() ? 'OK' : 'PENDING',
+                                            });
+                                          }}
+                                          onKeyDown={(e) => handleCellKeyDown(e, rIdx, wIdx)}
+                                          placeholder="2537"
+                                          title={wp.error || wp.formatted || ''}
+                                          className={`w-full rounded-lg border px-2 py-1.5 text-sm font-mono text-center disabled:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-300 ${
+                                            wp.error ? 'border-rose-400 bg-rose-50' : 'border-slate-300'
+                                          }`}
+                                        />
+                                      </td>
+                                    );
+                                  })}
                                   <td className="py-2 px-2 text-center font-mono font-bold text-sky-800">
-                                    {ln.result_time_str || '-'}
+                                    {watchesPreview.hasError ? (
+                                      <span className="text-xs text-rose-600 font-normal">格式有误</span>
+                                    ) : (
+                                      watchesPreview.formatted || dr.result_time_str || ln.result_time_str || '-'
+                                    )}
                                   </td>
                                 </>
                               ) : (
@@ -464,6 +578,7 @@ export const ResultsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                                           const nextStatus = active ? 'PENDING' : opt.val;
                                           updateDraft(ln.lane_id, {
                                             status: nextStatus,
+                                            raw_status: nextStatus,
                                             result_time_str: '',
                                             watch1_str: '',
                                             watch2_str: '',

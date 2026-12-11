@@ -11,6 +11,27 @@ interface Props {
   onToast: (msg: string, type?: 'ok' | 'err') => void;
 }
 
+function inferEventMetaFromName(rawName: string): { stroke: string; distance: number; is_relay: boolean } {
+  const s = rawName.trim();
+  const is_relay = s.includes('接力') || /[×*xX]/.test(s);
+  let stroke = '其他';
+  for (const st of ['自由泳', '仰泳', '蛙泳', '蝶泳', '混合泳']) {
+    if (s.includes(st)) {
+      stroke = st;
+      break;
+    }
+  }
+  let distance = 50;
+  if (is_relay) {
+    const m = s.match(/(\d+)\s*[×*xX]\s*(\d+)/);
+    distance = m ? Number(m[1]) * Number(m[2]) : 200;
+  } else {
+    const m = s.match(/(\d+)/);
+    distance = m ? Number(m[1]) : 50;
+  }
+  return { stroke, distance, is_relay };
+}
+
 function buildSessionLabel(no: number, date: string, period: string, startTime: string): string {
   const parts: string[] = [];
   if (date.trim()) parts.push(date.trim().replace(/-/g, '.'));
@@ -160,20 +181,25 @@ export const SetupPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast }) => 
     }
   };
 
-  const persistSessions = async (nextSessions: SessionConfig[], oldLabel?: string, newLabel?: string) => {
+  const persistSessions = async (nextSessions: SessionConfig[], renameMap?: Record<string, string>) => {
     setSessions(nextSessions);
     try {
       await api.updateMeet(meet.id, {
         session_label: nextSessions[0]?.label || '',
         config: { sessions: nextSessions },
       });
-      // If a session was renamed, update events belonging to the old label
-      if (oldLabel && newLabel && oldLabel !== newLabel) {
-        const affected = events.filter((e) => e.session_label === oldLabel);
-        for (const ev of affected) {
-          await api.updateEvent(meet.id, ev.id, { session_label: newLabel });
+      if (renameMap && Object.keys(renameMap).length > 0) {
+        let updatedAny = false;
+        for (const ev of events) {
+          const mapped = renameMap[ev.session_label];
+          if (mapped && mapped !== ev.session_label) {
+            await api.updateEvent(meet.id, ev.id, { session_label: mapped });
+            updatedAny = true;
+          }
         }
-        await loadLists();
+        if (updatedAny) {
+          await loadLists();
+        }
       }
       await onMeetUpdated();
     } catch (e: any) {
@@ -206,16 +232,28 @@ export const SetupPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast }) => 
       merged.label = buildSessionLabel(merged.no, merged.date, merged.period, merged.start_time);
       return merged;
     });
-    await persistSessions(updated, oldLabel, updated[idx].label);
+    const newLabel = updated[idx].label;
+    await persistSessions(updated, oldLabel !== newLabel ? { [oldLabel]: newLabel } : undefined);
   };
 
   const removeSession = async (idx: number) => {
     if (sessions.length <= 1) return;
     const removedLabel = sessions[idx].label;
-    const remaining = sessions
-      .filter((_, i) => i !== idx)
-      .map((s, i) => ({ ...s, no: i + 1, label: buildSessionLabel(i + 1, s.date, s.period, s.start_time) }));
-    await persistSessions(remaining, removedLabel, remaining[0].label);
+    const keptOriginals = sessions.filter((_, i) => i !== idx);
+    const remaining = keptOriginals.map((s, i) => ({
+      ...s,
+      no: i + 1,
+      label: buildSessionLabel(i + 1, s.date, s.period, s.start_time),
+    }));
+    const renameMap: Record<string, string> = {
+      [removedLabel]: remaining[0].label,
+    };
+    keptOriginals.forEach((orig, i) => {
+      if (orig.label !== remaining[i].label) {
+        renameMap[orig.label] = remaining[i].label;
+      }
+    });
+    await persistSessions(remaining, renameMap);
     onToast('场次已删除');
   };
 
@@ -677,7 +715,19 @@ export const SetupPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast }) => 
                   }`}
                 >
                   <span className="font-semibold">{g.name}</span>
-                  <span className="text-xs opacity-80">{g.is_exhibition ? '测试/不计分' : '正式计分'}</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.updateGroup(meet.id, g.id, { is_exhibition: !g.is_exhibition });
+                      await loadLists();
+                      await onMeetUpdated();
+                      onToast(`已将「${g.name}」设为${!g.is_exhibition ? '测试/不计分组别' : '正式计分组别'}`);
+                    }}
+                    className="text-xs underline opacity-85 hover:opacity-100 cursor-pointer"
+                    title="点击切换正式计分 / 测试不计分"
+                  >
+                    {g.is_exhibition ? '测试/不计分' : '正式计分'}
+                  </button>
                   <button
                     onClick={async () => {
                       await api.deleteGroup(meet.id, g.id);
@@ -741,13 +791,16 @@ export const SetupPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast }) => 
                 </select>
                 <input
                   value={newEv.name}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const meta = inferEventMetaFromName(e.target.value);
                     setNewEv({
                       ...newEv,
                       name: e.target.value,
-                      is_relay: e.target.value.includes('接力'),
-                    })
-                  }
+                      stroke: meta.stroke,
+                      distance: meta.distance,
+                      is_relay: meta.is_relay,
+                    });
+                  }}
                   placeholder="项目名 如 200米混合泳"
                   className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs w-40"
                 />

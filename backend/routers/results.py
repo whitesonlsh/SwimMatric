@@ -5,12 +5,13 @@ from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import Athlete, Entry, Event, Heat, LaneAssignment, Meet, Unit
-from backend.schemas import BatchResultUpdate
+from backend.schemas import BatchResultUpdate, format_event_full_name
 from backend.services.scoring import (
     compute_hand_watches_ms,
     compute_medal_table,
     compute_team_standings,
     format_ms_to_time,
+    get_all_events_ranked_results,
     get_awards_list,
     get_event_ranked_results,
     parse_time_to_ms,
@@ -43,7 +44,7 @@ def list_events_result_progress(meet_id: int, db: Session = Depends(get_db)):
             "event_no": ev.event_no,
             "name": ev.name,
             "gender": ev.gender,
-            "full_name": f"{ev.gender}子{ev.name}" if ev.gender in ("男", "女") else ev.name,
+            "full_name": format_event_full_name(ev.gender, ev.name),
             "round_type": ev.round_type,
             "is_relay": ev.is_relay,
             "status": ev.status,
@@ -97,7 +98,7 @@ def get_event_result_sheet(meet_id: int, event_id: int, db: Session = Depends(ge
                 "lane_id": la.id,
                 "lane_no": la.lane_no,
                 "event_id": la.event_id,
-                "event_label": f"{lane_ev.gender}子{lane_ev.name}" if lane_ev else "",
+                "event_label": format_event_full_name(lane_ev.gender, lane_ev.name) if lane_ev else "",
                 "entry_id": ent.id,
                 "name": ent.relay_team_label if ent.is_relay_team else (ath.name if ath else ""),
                 "student_id": ath.student_id if ath else "",
@@ -136,7 +137,7 @@ def get_event_result_sheet(meet_id: int, event_id: int, db: Session = Depends(ge
             "event_no": ev.event_no,
             "name": ev.name,
             "gender": ev.gender,
-            "full_name": f"{ev.gender}子{ev.name}" if ev.gender in ("男", "女") else ev.name,
+            "full_name": format_event_full_name(ev.gender, ev.name),
             "round_type": ev.round_type,
             "is_relay": ev.is_relay,
             "status": ev.status,
@@ -152,9 +153,13 @@ def save_event_results(meet_id: int, event_id: int, payload: BatchResultUpdate, 
     if not meet:
         raise HTTPException(404, "赛事不存在")
 
+    lanes_map = {
+        la.id: la
+        for la in db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet_id).all()
+    }
     touched_events = {event_id}
     for item in payload.results:
-        la = db.query(LaneAssignment).filter(LaneAssignment.id == item.lane_id, LaneAssignment.meet_id == meet_id).first()
+        la = lanes_map.get(item.lane_id)
         if not la:
             continue
         touched_events.add(la.event_id)
@@ -217,21 +222,20 @@ def get_standings(meet_id: int, db: Session = Depends(get_db)):
     standings = compute_team_standings(db, meet)
     medals = compute_medal_table(db, meet)
 
-    events = (
-        db.query(Event)
-        .filter(Event.meet_id == meet_id, Event.status != "cancelled")
-        .order_by(Event.sort_order, Event.event_no)
-        .all()
-    )
+    all_ranked = get_all_events_ranked_results(db, meet, include_cancelled=False)
     top8_matrix = []
-    for ev in events:
-        res = get_event_ranked_results(db, meet, ev.id)
-        top8 = [it for it in res.get("items", []) if not it["is_exhibition"] and it["overall_rank"] and it["overall_rank"] <= 8]
+    for res in all_ranked:
+        eff_adm = res.get("effective_admission", 8)
+        top8 = [
+            it
+            for it in res.get("items", [])
+            if not it["is_exhibition"] and it["overall_rank"] and it["overall_rank"] <= min(8, eff_adm)
+        ]
         top8_matrix.append({
-            "event_id": ev.id,
-            "event_no": ev.event_no,
-            "gender": ev.gender,
-            "name": ev.name,
+            "event_id": res["event_id"],
+            "event_no": res["event_no"],
+            "gender": res["gender"],
+            "name": res["name"],
             "full_name": res["full_name"],
             "top8": top8,
         })

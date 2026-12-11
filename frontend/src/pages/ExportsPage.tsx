@@ -76,16 +76,34 @@ export const ExportsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
     });
   };
 
-  const saveLayout = async () => {
+  const saveLayout = async (silent = false) => {
     try {
       await api.updateMeet(meet.id, { config: { certificate_layout: layout } });
       clearDraft(draftKey);
       setLayoutDirty(false);
       await onMeetUpdated();
-      onToast('奖状套打坐标与落款模板已保存');
+      if (!silent) {
+        onToast('奖状套打坐标与落款模板已保存');
+      }
+      return true;
     } catch (e: any) {
       onToast(e.message, 'err');
+      return false;
     }
+  };
+
+  const handleOpenCertPrint = async (mode: 'cert_full' | 'cert_overlay') => {
+    if (layoutDirty) {
+      await saveLayout(true);
+    }
+    onOpenPrint(mode, undefined, { scope: certScope, maxRank: certMaxRank });
+  };
+
+  const handleDownloadCertDocx = async (mode: 'full' | 'overlay') => {
+    if (layoutDirty) {
+      await saveLayout(true);
+    }
+    window.location.href = `/api/meets/${meet.id}/export/certificates.docx?scope=${certScope}&mode=${mode}&max_rank=${certMaxRank}`;
   };
 
   const fieldKeys = Object.keys(layout.fields || {});
@@ -389,29 +407,31 @@ export const ExportsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
 
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
-                onClick={() => onOpenPrint('cert_full', undefined, { scope: certScope, maxRank: certMaxRank })}
+                onClick={() => handleOpenCertPrint('cert_full')}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold py-2.5 px-3 cursor-pointer"
               >
                 <Printer className="w-4 h-4" /> A4 完整版直接彩打
               </button>
               <button
-                onClick={() => onOpenPrint('cert_overlay', undefined, { scope: certScope, maxRank: certMaxRank })}
+                onClick={() => handleOpenCertPrint('cert_overlay')}
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold py-2.5 px-3 cursor-pointer"
               >
                 <Printer className="w-4 h-4" /> 预印纸坐标套打
               </button>
-              <a
-                href={`/api/meets/${meet.id}/export/certificates.docx?scope=${certScope}&mode=full&max_rank=${certMaxRank}`}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold py-2 px-3"
+              <button
+                type="button"
+                onClick={() => handleDownloadCertDocx('full')}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold py-2 px-3 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" /> 导出完整版 Word
-              </a>
-              <a
-                href={`/api/meets/${meet.id}/export/certificates.docx?scope=${certScope}&mode=overlay&max_rank=${certMaxRank}`}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold py-2 px-3"
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadCertDocx('overlay')}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold py-2 px-3 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" /> 导出套打版 Word
-              </a>
+              </button>
             </div>
 
             {/* Overlay coordinate fine-tuning */}
@@ -421,7 +441,7 @@ export const ExportsPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                   预印纸套打坐标微调（mm / pt）
                 </span>
                 <button
-                  onClick={saveLayout}
+                  onClick={() => saveLayout(false)}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-sky-700 hover:underline cursor-pointer"
                 >
                   <Save className="w-3.5 h-3.5" /> 保存坐标

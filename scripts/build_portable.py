@@ -166,7 +166,7 @@ def package_release(version: str) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(description="Build standalone portable SwimMatric package.")
-    parser.add_argument("--version", default="v1.0.0", help="Release version tag (default: v1.0.0)")
+    parser.add_argument("--version", default="v1.0.1", help="Release version tag (default: v1.0.1)")
     parser.add_argument("--skip-frontend", action="store_true", help="Reuse existing frontend/dist")
     args = parser.parse_args()
 

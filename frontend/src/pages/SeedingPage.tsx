@@ -106,9 +106,10 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
     heatId: number,
     laneNo: number,
     eventId: number,
+    locked: boolean,
     occ: LaneItem | undefined
   ) => {
-    if (e.button !== 0 || !occ) return;
+    if (e.button !== 0 || !occ || locked) return;
 
     const startX = e.clientX;
     const startY = e.clientY;
@@ -195,8 +196,20 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
   };
 
   // Keep click-to-select fallback for quick clicks or touchpads
-  const handleCellClick = async (heatId: number, laneNo: number, eventId: number, occupant: LaneItem | undefined) => {
+  const handleCellClick = async (
+    heatId: number,
+    laneNo: number,
+    eventId: number,
+    locked: boolean,
+    occupant: LaneItem | undefined
+  ) => {
     if (suppressClickRef.current) return;
+    if (locked) {
+      if (occupant || selectedLane) {
+        onToast('该项目排道已锁定，请先点击右上角「已锁定」解锁后再调道', 'err');
+      }
+      return;
+    }
     if (!selectedLane) {
       if (!occupant) return;
       setSelectedLane({ laneId: occupant.lane_id, eventId, label: `${occupant.name} (${occupant.unit_short_name})` });
@@ -263,7 +276,8 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
           )}
           <button
             onClick={() => {
-              setCombinePrimary(activeEvents[0]?.id || 0);
+              const unlocked = activeEvents.filter((e) => !e.heats_locked && !e.combined_with_event_id);
+              setCombinePrimary(unlocked[0]?.id || 0);
               setCombineSecondary([]);
               setShowCombine(true);
             }}
@@ -298,12 +312,17 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                   <b>{ev.event_no}. {ev.full_name}</b> 已与「{primary?.event_no}. {primary?.full_name}」并组同游（成绩仍独立排名）
                 </span>
                 <button
+                  disabled={Boolean(primary?.heats_locked || ev.heats_locked)}
                   onClick={async () => {
-                    await api.uncombineEvent(meet.id, ev.id);
-                    await loadHeats();
-                    onToast('已拆分并组并重新独立排道');
+                    try {
+                      await api.uncombineEvent(meet.id, ev.id);
+                      await loadHeats();
+                      onToast('已拆分并组并重新独立排道');
+                    } catch (err: any) {
+                      onToast(err.message, 'err');
+                    }
                   }}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:underline cursor-pointer"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Unlink className="w-3.5 h-3.5" /> 解除并组
                 </button>
@@ -337,12 +356,17 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                 <div className="flex items-center gap-1.5">
                   {ev.heats[0]?.is_combined && (
                     <button
+                      disabled={ev.heats_locked}
                       onClick={async () => {
-                        await api.uncombineEvent(meet.id, ev.id);
-                        await loadHeats();
-                        onToast('已解除并组');
+                        try {
+                          await api.uncombineEvent(meet.id, ev.id);
+                          await loadHeats();
+                          onToast('已解除并组');
+                        } catch (err: any) {
+                          onToast(err.message, 'err');
+                        }
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-medium cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Unlink className="w-3 h-3" /> 拆分并组
                     </button>
@@ -357,11 +381,16 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                     </button>
                   )}
                   <button
+                    disabled={ev.heats_locked}
                     onClick={async () => {
-                      await api.addHeat(meet.id, ev.id);
-                      await loadHeats();
+                      try {
+                        await api.addHeat(meet.id, ev.id);
+                        await loadHeats();
+                      } catch (err: any) {
+                        onToast(err.message, 'err');
+                      }
                     }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs text-slate-700 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                   >
                     <Plus className="w-3 h-3" /> 加一组
                   </button>
@@ -413,11 +442,15 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                           <tr key={h.id}>
                             <td className="py-2 px-2 text-center font-bold text-slate-700 bg-slate-50/50">
                               <div>第{h.heat_no}组</div>
-                              {h.lanes.length === 0 && (
+                              {h.lanes.length === 0 && !ev.heats_locked && (
                                 <button
                                   onClick={async () => {
-                                    await api.deleteHeat(meet.id, h.id);
-                                    await loadHeats();
+                                    try {
+                                      await api.deleteHeat(meet.id, h.id);
+                                      await loadHeats();
+                                    } catch (err: any) {
+                                      onToast(err.message, 'err');
+                                    }
                                   }}
                                   className="text-rose-500 hover:text-rose-700 mt-1 cursor-pointer"
                                   title="删除空组"
@@ -444,8 +477,8 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                                   data-heat-id={h.id}
                                   data-lane-no={ln}
                                   data-event-id={ev.id}
-                                  onPointerDown={(e) => handleCellPointerDown(e, h.id, ln, ev.id, occ)}
-                                  onClick={() => handleCellClick(h.id, ln, ev.id, occ)}
+                                  onPointerDown={(e) => handleCellPointerDown(e, h.id, ln, ev.id, ev.heats_locked, occ)}
+                                  onClick={() => handleCellClick(h.id, ln, ev.id, ev.heats_locked, occ)}
                                   className={`p-1.5 border-l border-slate-100 text-center align-middle transition relative select-none ${
                                     isSource
                                       ? 'bg-sky-50/60 opacity-40 ring-2 ring-inset ring-sky-400 ring-dashed'
@@ -454,10 +487,10 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                                       : isSel
                                       ? 'bg-sky-200 ring-2 ring-inset ring-sky-600'
                                       : occ?.is_exhibition
-                                      ? 'bg-amber-50 hover:bg-amber-100/80 cursor-grab'
+                                      ? `bg-amber-50 ${ev.heats_locked ? '' : 'hover:bg-amber-100/80 cursor-grab'}`
                                       : occ
-                                      ? 'hover:bg-sky-50 cursor-grab'
-                                      : isSameEventWhileDragging || selectedLane?.eventId === ev.id
+                                      ? `${ev.heats_locked ? '' : 'hover:bg-sky-50 cursor-grab'}`
+                                      : !ev.heats_locked && (isSameEventWhileDragging || selectedLane?.eventId === ev.id)
                                       ? 'bg-emerald-50/30 hover:bg-emerald-100/60 cursor-pointer'
                                       : 'bg-slate-50/20'
                                   }`}
@@ -465,7 +498,7 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                                   {occ ? (
                                     <div className="space-y-0.5">
                                       <div className="font-bold text-slate-900 truncate flex items-center justify-center gap-0.5" title={occ.name}>
-                                        <GripVertical className="w-3 h-3 text-slate-300 shrink-0" />
+                                        {!ev.heats_locked && <GripVertical className="w-3 h-3 text-slate-300 shrink-0" />}
                                         <span className="truncate">{occ.name}</span>
                                       </div>
                                       <div className="text-[11px] text-slate-500 truncate" title={occ.unit_name}>
@@ -476,7 +509,7 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                                           测试
                                         </span>
                                       )}
-                                      {h.is_combined && occ.event_id !== ev.id && (
+                                      {h.is_combined && (
                                         <div className="text-[10px] text-indigo-700 font-medium truncate">
                                           [{occ.event_short}]
                                         </div>
@@ -548,18 +581,20 @@ export const SeedingPage: React.FC<Props> = ({ meet, onMeetUpdated, onOpenPrint,
                 onChange={(e) => setCombinePrimary(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               >
-                {activeEvents.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.event_no}. {e.full_name} ({e.official_count + e.exhibition_count}人/队)
-                  </option>
-                ))}
+                {activeEvents
+                  .filter((e) => !e.heats_locked)
+                  .map((e) => (
+                    <option key={e.id} value={e.id}>
+                      {e.event_no}. {e.full_name} ({e.official_count + e.exhibition_count}人/队)
+                    </option>
+                  ))}
               </select>
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">勾选要并入的项目（可多选）</label>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">勾选要并入的项目（可多选，已锁定项目需先解锁）</label>
               <div className="max-h-52 overflow-y-auto border rounded-xl p-2 space-y-1">
                 {activeEvents
-                  .filter((e) => e.id !== combinePrimary)
+                  .filter((e) => e.id !== combinePrimary && !e.heats_locked)
                   .map((e) => {
                     const checked = combineSecondary.includes(e.id);
                     return (

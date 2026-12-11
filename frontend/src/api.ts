@@ -110,8 +110,13 @@ export const api = {
   recalculateMeet: (meetId: number) => request<any>(`/api/meets/${meetId}/results/recalculate`, { method: 'POST' }),
   getStandings: (meetId: number) => request<any>(`/api/meets/${meetId}/standings`),
   getAwards: (meetId: number, maxRank = 8) => request<any>(`/api/meets/${meetId}/awards?max_rank=${maxRank}`),
-  getPrintData: (meetId: number, eventId?: number) =>
-    request<any>(`/api/meets/${meetId}/print-data${eventId ? `?event_id=${eventId}` : ''}`),
+  getPrintData: (meetId: number, eventId?: number, maxRank?: number) => {
+    const params = new URLSearchParams();
+    if (eventId) params.set('event_id', String(eventId));
+    if (maxRank) params.set('max_rank', String(maxRank));
+    const qs = params.toString();
+    return request<any>(`/api/meets/${meetId}/print-data${qs ? `?${qs}` : ''}`);
+  },
 
   // Backup
   restoreBackup: (file: File) => {

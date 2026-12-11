@@ -1,9 +1,11 @@
+import io
 import json
 import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from PIL import Image
 from sqlalchemy.orm import Session
 
 from backend.database import UPLOADS_DIR, get_db
@@ -29,6 +31,8 @@ from backend.schemas import (
     OfficialCreate,
     OfficialUpdate,
     ReorderEventsRequest,
+    format_event_full_name,
+    merge_meet_config_dict,
     parse_meet_config,
 )
 from backend.services.importer import UNIVERSITY_STANDARD_EVENTS
@@ -178,11 +182,7 @@ def update_meet(meet_id: int, payload: MeetUpdate, db: Session = Depends(get_db)
     config_changed = False
     if "config" in data and data["config"] is not None:
         cur_cfg = parse_meet_config(m.config_json)
-        for k, v in data["config"].items():
-            if k == "certificate_layout" and isinstance(v, dict):
-                cur_cfg["certificate_layout"].update(v)
-            else:
-                cur_cfg[k] = v
+        merge_meet_config_dict(cur_cfg, data["config"])
         m.config_json = json.dumps(cur_cfg, ensure_ascii=False)
         config_changed = True
         del data["config"]
@@ -218,9 +218,24 @@ async def upload_cover_asset(
     ext = Path(file.filename or "cover.png").suffix.lower() or ".png"
     if ext not in (".png", ".jpg", ".jpeg", ".webp"):
         raise HTTPException(400, "仅支持 PNG / JPG / WEBP 图片")
-    fname = f"meet_{meet_id}_{kind}_{datetime.now().strftime('%Y%m%d%H%M%S')}{ext}"
-    dest = UPLOADS_DIR / fname
     content = await file.read()
+    try:
+        img = Image.open(io.BytesIO(content))
+        img.load()
+    except Exception:
+        raise HTTPException(400, "无效的图片文件")
+
+    # Convert WEBP (or non-standard modes) to PNG so python-docx add_picture() never fails
+    if ext == ".webp":
+        out_buf = io.BytesIO()
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA")
+        img.save(out_buf, format="PNG")
+        content = out_buf.getvalue()
+        ext = ".png"
+
+    fname = f"meet_{meet_id}_{kind}_{datetime.now().strftime('%Y%m%d%H%M%S_%f')}{ext}"
+    dest = UPLOADS_DIR / fname
     dest.write_bytes(content)
     if kind == "logo":
         m.cover_logo_path = str(dest)
@@ -262,8 +277,21 @@ def update_group(meet_id: int, group_id: int, payload: GroupUpdate, db: Session 
     g = db.query(CompetitionGroup).filter(CompetitionGroup.id == group_id, CompetitionGroup.meet_id == meet_id).first()
     if not g:
         raise HTTPException(404, "组别不存在")
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    exh_changed = "is_exhibition" in updates and updates["is_exhibition"] is not None and bool(updates["is_exhibition"]) != bool(g.is_exhibition)
+    for k, v in updates.items():
         setattr(g, k, v)
+    db.flush()
+    if exh_changed:
+        is_exh = bool(g.is_exhibition)
+        for ath in db.query(Athlete).filter(Athlete.meet_id == meet_id, Athlete.group_id == group_id).all():
+            ath.is_exhibition = is_exh
+        for ent in db.query(Entry).filter(Entry.meet_id == meet_id, Entry.group_id == group_id).all():
+            ent.is_exhibition = is_exh
+        db.flush()
+        meet = db.query(Meet).filter(Meet.id == meet_id).first()
+        if meet:
+            recalculate_all_meet_results(db, meet)
     db.commit()
     return {"id": g.id, "name": g.name, "is_exhibition": g.is_exhibition, "sort_order": g.sort_order}
 
@@ -348,7 +376,7 @@ def list_events(meet_id: int, db: Session = Depends(get_db)):
             "event_no": ev.event_no,
             "name": ev.name,
             "gender": ev.gender,
-            "full_name": f"{ev.gender}子{ev.name}" if ev.gender in ("男", "女") else ev.name,
+            "full_name": format_event_full_name(ev.gender, ev.name),
             "stroke": ev.stroke,
             "distance": ev.distance,
             "is_relay": ev.is_relay,
@@ -394,8 +422,18 @@ def update_event(meet_id: int, event_id: int, payload: EventUpdate, db: Session 
     ev = db.query(Event).filter(Event.id == event_id, Event.meet_id == meet_id).first()
     if not ev:
         raise HTTPException(404, "项目不存在")
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    for k, v in updates.items():
         setattr(ev, k, v)
+    # Keep lock state synchronized across combined primary & secondary events
+    if "heats_locked" in updates and updates["heats_locked"] is not None:
+        lock_val = bool(updates["heats_locked"])
+        primary_id = ev.combined_with_event_id or ev.id
+        for rel_ev in db.query(Event).filter(
+            Event.meet_id == meet_id,
+            (Event.id == primary_id) | (Event.combined_with_event_id == primary_id),
+        ).all():
+            rel_ev.heats_locked = lock_val
     db.commit()
     return {"id": ev.id, "updated": True}
 

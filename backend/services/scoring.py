@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from backend.models import Athlete, Entry, Event, Heat, LaneAssignment, Meet, Unit
-from backend.schemas import parse_meet_config
+from backend.schemas import format_event_full_name, parse_meet_config
 
 
 def parse_time_to_ms(raw: Optional[str]) -> Optional[int]:
@@ -79,8 +79,8 @@ def parse_time_to_ms(raw: Optional[str]) -> Optional[int]:
         raise ValueError(f"时间格式无效: '{raw}'")
     sec = int(m.group(1))
     frac = m.group(2) or "0"
-    if mins > 0 and sec >= 60:
-        raise ValueError(f"秒数不能大于等于 60: '{raw}'")
+    if sec >= 60:
+        raise ValueError(f"秒数不能大于等于 60: '{raw}'（超过 1 分钟请使用分:秒格式，如 1:05.37 或简输 10537）")
     if len(frac) == 1:
         ms_frac = int(frac) * 100
     elif len(frac) == 2:
@@ -115,8 +115,18 @@ def compute_hand_watches_ms(
         return valid[0]
     if len(valid) == 2:
         avg = (valid[0] + valid[1]) / 2.0
-        return int(round(avg / 10.0)) * 10
+        # FINA hand-timing rule: 0.005s rounds up to the slower 0.01s (standard half-up on centiseconds)
+        return int((avg + 5.0) // 10.0) * 10
     return valid[1]
+
+
+def compute_effective_admission(cfg: Dict[str, Any], official_entries_count: int) -> int:
+    admission_count = int(cfg.get("admission_count", 8))
+    decrement_admission = bool(cfg.get("decrement_admission", False))
+    decrement_delta = int(cfg.get("decrement_delta", 1))
+    if decrement_admission and official_entries_count < admission_count:
+        return max(0, official_entries_count - decrement_delta)
+    return admission_count
 
 
 def recalculate_event_results(db: Session, meet: Meet, event_id: int) -> None:
@@ -203,9 +213,7 @@ def recalculate_event_results(db: Session, meet: Meet, event_id: int) -> None:
             else:
                 la.remark = custom_note
 
-    effective_admission = admission_count
-    if decrement_admission and official_entries_count <= admission_count:
-        effective_admission = max(0, official_entries_count - decrement_delta)
+    effective_admission = compute_effective_admission(cfg, official_entries_count)
 
     # 1. Heat ranking (per heat_id, official OK swimmers only)
     by_heat: Dict[int, List[LaneAssignment]] = defaultdict(list)
@@ -291,14 +299,29 @@ def compute_team_standings(db: Session, meet: Meet) -> List[Dict[str, Any]]:
     and tie-breakers (by 1st places, 2nd places...).
     Units with total_points <= 0 get rank = None (displayed as '-').
     """
+    cfg = parse_meet_config(meet.config_json)
+    max_place_slots = max(8, int(cfg.get("admission_count", 8)), len(cfg.get("points_table", [])))
+
     units = db.query(Unit).filter(Unit.meet_id == meet.id).order_by(Unit.sort_order, Unit.id).all()
-    events = {e.id: e for e in db.query(Event).filter(Event.meet_id == meet.id).all()}
+    events = {
+        e.id: e
+        for e in db.query(Event).filter(Event.meet_id == meet.id, Event.status != "cancelled").all()
+    }
     entries = {e.id: e for e in db.query(Entry).filter(Entry.meet_id == meet.id).all()}
     athletes = {a.id: a for a in db.query(Athlete).filter(Athlete.meet_id == meet.id).all()}
     lanes = db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet.id).all()
 
+    off_count_by_ev: Dict[int, int] = defaultdict(int)
+    for la in lanes:
+        ent = entries.get(la.entry_id)
+        if ent and not ent.is_exhibition and la.event_id in events:
+            off_count_by_ev[la.event_id] += 1
+    eff_adm_by_ev = {eid: compute_effective_admission(cfg, off_count_by_ev.get(eid, 0)) for eid in events}
+
     stats: Dict[int, Dict[str, Any]] = {}
+    ext_places: Dict[int, List[int]] = {}
     for u in units:
+        ext_places[u.id] = [0] * max_place_slots
         stats[u.id] = {
             "unit_id": u.id,
             "unit_name": u.name,
@@ -345,14 +368,18 @@ def compute_team_standings(db: Session, meet: Meet) -> List[Dict[str, Any]]:
                 athletes[entry.athlete_id].name if entry.athlete_id in athletes else ""
             )
             st["penalties_detail"].append({
-                "event_name": f"{ev.gender}{ev.name}",
+                "event_name": format_event_full_name(ev.gender, ev.name),
                 "athlete_name": who,
                 "points": float(la.penalty_points),
                 "reason": la.remark or "无故弃权",
             })
 
-        if la.overall_rank and 1 <= la.overall_rank <= 8:
-            st["place_counts"][la.overall_rank - 1] += 1
+        eff_adm = eff_adm_by_ev.get(ev.id, 8)
+        if la.overall_rank and 1 <= la.overall_rank <= eff_adm:
+            if la.overall_rank <= 8:
+                st["place_counts"][la.overall_rank - 1] += 1
+            if la.overall_rank <= max_place_slots:
+                ext_places[entry.unit_id][la.overall_rank - 1] += 1
 
     scored = []
     zero_or_neg = []
@@ -380,7 +407,7 @@ def compute_team_standings(db: Session, meet: Meet) -> List[Dict[str, Any]]:
                 zero_or_neg.append(st)
 
     def sort_key(s: Dict[str, Any]) -> Tuple:
-        return (s["total_points"],) + tuple(s["place_counts"])
+        return (s["total_points"],) + tuple(ext_places[s["unit_id"]])
 
     scored.sort(key=sort_key, reverse=True)
 
@@ -404,10 +431,21 @@ def compute_team_standings(db: Session, meet: Meet) -> List[Dict[str, Any]]:
 
 
 def compute_medal_table(db: Session, meet: Meet) -> List[Dict[str, Any]]:
+    cfg = parse_meet_config(meet.config_json)
     units = db.query(Unit).filter(Unit.meet_id == meet.id).order_by(Unit.sort_order, Unit.id).all()
-    events = {e.id: e for e in db.query(Event).filter(Event.meet_id == meet.id).all()}
+    events = {
+        e.id: e
+        for e in db.query(Event).filter(Event.meet_id == meet.id, Event.status != "cancelled").all()
+    }
     entries = {e.id: e for e in db.query(Entry).filter(Entry.meet_id == meet.id).all()}
     lanes = db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet.id).all()
+
+    off_count_by_ev: Dict[int, int] = defaultdict(int)
+    for la in lanes:
+        ent = entries.get(la.entry_id)
+        if ent and not ent.is_exhibition and la.event_id in events:
+            off_count_by_ev[la.event_id] += 1
+    eff_adm_by_ev = {eid: compute_effective_admission(cfg, off_count_by_ev.get(eid, 0)) for eid in events}
 
     medals: Dict[int, Dict[str, Any]] = {}
     for u in units:
@@ -433,7 +471,8 @@ def compute_medal_table(db: Session, meet: Meet) -> List[Dict[str, Any]]:
         ev = events.get(la.event_id)
         if not entry or not ev or entry.is_exhibition or entry.unit_id not in medals:
             continue
-        if la.overall_rank not in (1, 2, 3):
+        eff_adm = eff_adm_by_ev.get(ev.id, 8)
+        if la.overall_rank not in (1, 2, 3) or la.overall_rank > eff_adm:
             continue
         m = medals[entry.unit_id]
         if la.overall_rank == 1:
@@ -473,23 +512,24 @@ def compute_medal_table(db: Session, meet: Meet) -> List[Dict[str, Any]]:
     return has_medals + no_medals
 
 
-def get_event_ranked_results(db: Session, meet: Meet, event_id: int) -> Dict[str, Any]:
-    """Return full ranked result list for a single event (for bulletin, results book, certificates)."""
-    ev = db.query(Event).filter(Event.id == event_id, Event.meet_id == meet.id).first()
-    if not ev:
-        return {}
-    units = {u.id: u for u in db.query(Unit).filter(Unit.meet_id == meet.id).all()}
-    athletes = {a.id: a for a in db.query(Athlete).filter(Athlete.meet_id == meet.id).all()}
-    entries = {e.id: e for e in db.query(Entry).filter(Entry.meet_id == meet.id, Entry.event_id == event_id).all()}
-    heats = {h.id: h for h in db.query(Heat).filter(Heat.meet_id == meet.id).all()}
-    lanes = (
-        db.query(LaneAssignment)
-        .filter(LaneAssignment.meet_id == meet.id, LaneAssignment.event_id == event_id)
-        .all()
+def _build_ranked_dict_for_event(
+    ev: Event,
+    cfg: Dict[str, Any],
+    ev_lanes: List[LaneAssignment],
+    entries: Dict[int, Entry],
+    units: Dict[int, Unit],
+    athletes: Dict[int, Athlete],
+    heats: Dict[int, Heat],
+) -> Dict[str, Any]:
+    off_count = sum(
+        1
+        for la in ev_lanes
+        if la.entry_id in entries and not entries[la.entry_id].is_exhibition
     )
+    eff_adm = compute_effective_admission(cfg, off_count)
 
     items = []
-    for la in lanes:
+    for la in ev_lanes:
         entry = entries.get(la.entry_id)
         if not entry:
             continue
@@ -506,6 +546,11 @@ def get_event_ranked_results(db: Session, meet: Meet, event_id: int) -> Dict[str
             entry.relay_team_label
             if entry.is_relay_team
             else (athlete.name if athlete else "")
+        )
+        admitted = bool(
+            not entry.is_exhibition
+            and la.overall_rank is not None
+            and la.overall_rank <= eff_adm
         )
         items.append({
             "lane_id": la.id,
@@ -527,6 +572,8 @@ def get_event_ranked_results(db: Session, meet: Meet, event_id: int) -> Dict[str
             "result_time_str": la.result_time_str or "",
             "heat_rank": la.heat_rank,
             "overall_rank": la.overall_rank,
+            "admitted": admitted,
+            "effective_admission": eff_adm,
             "is_tied": bool(la.is_tied),
             "points": float(la.points or 0.0),
             "penalty_points": float(la.penalty_points or 0.0),
@@ -551,13 +598,51 @@ def get_event_ranked_results(db: Session, meet: Meet, event_id: int) -> Dict[str
         "event_no": ev.event_no,
         "name": ev.name,
         "gender": ev.gender,
-        "full_name": f"{ev.gender}子{ev.name}" if ev.gender in ("男", "女") else ev.name,
+        "full_name": format_event_full_name(ev.gender, ev.name),
         "round_type": ev.round_type,
         "is_relay": ev.is_relay,
         "status": ev.status,
         "session_label": ev.session_label or "",
+        "effective_admission": eff_adm,
         "items": items,
     }
+
+
+def get_all_events_ranked_results(
+    db: Session,
+    meet: Meet,
+    event_ids: Optional[List[int]] = None,
+    include_cancelled: bool = False,
+) -> List[Dict[str, Any]]:
+    """Batch-load ranked results across events in O(E + A) with 6 total queries instead of O(E * A) N+1 queries."""
+    cfg = parse_meet_config(meet.config_json)
+    q = db.query(Event).filter(Event.meet_id == meet.id)
+    if not include_cancelled:
+        q = q.filter(Event.status != "cancelled")
+    if event_ids is not None:
+        q = q.filter(Event.id.in_(event_ids))
+    events = q.order_by(Event.sort_order, Event.event_no).all()
+    if not events:
+        return []
+
+    units = {u.id: u for u in db.query(Unit).filter(Unit.meet_id == meet.id).all()}
+    athletes = {a.id: a for a in db.query(Athlete).filter(Athlete.meet_id == meet.id).all()}
+    entries = {e.id: e for e in db.query(Entry).filter(Entry.meet_id == meet.id).all()}
+    heats = {h.id: h for h in db.query(Heat).filter(Heat.meet_id == meet.id).all()}
+    lanes_by_ev: Dict[int, List[LaneAssignment]] = defaultdict(list)
+    for la in db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet.id).all():
+        lanes_by_ev[la.event_id].append(la)
+
+    return [
+        _build_ranked_dict_for_event(ev, cfg, lanes_by_ev.get(ev.id, []), entries, units, athletes, heats)
+        for ev in events
+    ]
+
+
+def get_event_ranked_results(db: Session, meet: Meet, event_id: int) -> Dict[str, Any]:
+    """Return full ranked result list for a single event (for bulletin, results book, certificates)."""
+    res_list = get_all_events_ranked_results(db, meet, event_ids=[event_id], include_cancelled=True)
+    return res_list[0] if res_list else {}
 
 
 def get_awards_list(db: Session, meet: Meet, max_rank: int = 8) -> Dict[str, Any]:
@@ -565,25 +650,20 @@ def get_awards_list(db: Session, meet: Meet, max_rank: int = 8) -> Dict[str, Any
     cfg = parse_meet_config(meet.config_json)
     limit = max_rank or int(cfg.get("admission_count", 8))
 
-    events = (
-        db.query(Event)
-        .filter(Event.meet_id == meet.id, Event.status != "cancelled")
-        .order_by(Event.sort_order, Event.event_no)
-        .all()
-    )
+    all_res = get_all_events_ranked_results(db, meet, include_cancelled=False)
     individual_awards = []
     relay_awards = []
 
-    for ev in events:
-        res = get_event_ranked_results(db, meet, ev.id)
+    for res in all_res:
+        eff_limit = min(limit, res.get("effective_admission", limit))
         for it in res.get("items", []):
-            if it["is_exhibition"] or not it["overall_rank"] or it["overall_rank"] > limit:
+            if it["is_exhibition"] or not it["overall_rank"] or it["overall_rank"] > eff_limit:
                 continue
             award = {
-                "award_type": "relay" if ev.is_relay else "individual",
-                "event_no": ev.event_no,
+                "award_type": "relay" if res["is_relay"] else "individual",
+                "event_no": res["event_no"],
                 "event_name": res["full_name"],
-                "round_type": ev.round_type,
+                "round_type": res["round_type"],
                 "rank": it["overall_rank"],
                 "rank_label": f"第{it['overall_rank']}名",
                 "name": it["name"],
@@ -593,7 +673,7 @@ def get_awards_list(db: Session, meet: Meet, max_rank: int = 8) -> Dict[str, Any
                 "result_time_str": it["result_time_str"],
                 "points": it["points"],
             }
-            if ev.is_relay:
+            if res["is_relay"]:
                 relay_awards.append(award)
             else:
                 individual_awards.append(award)

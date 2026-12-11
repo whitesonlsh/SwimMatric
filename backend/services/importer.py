@@ -11,7 +11,7 @@ import xlrd
 from sqlalchemy.orm import Session
 
 from backend.models import Athlete, CompetitionGroup, Entry, Event, Meet, Unit
-from backend.schemas import parse_meet_config
+from backend.schemas import format_event_full_name, parse_meet_config
 from backend.services.scoring import parse_time_to_ms
 
 
@@ -85,16 +85,26 @@ def normalize_event_name(raw: str) -> str:
     # Fix missing 米 in relay & individual (prevent partial-digit backtracking!)
     s = re.sub(r"^(4×\d+)(?![\d米])", r"\1米", s)
     s = re.sub(r"^(\d+)(?![\d米×])", r"\1米", s)
+    # Expand short single-char stroke aliases (e.g. 50蝶 -> 50米蝶泳, 100自 -> 100米自由泳, 4×50米自接 -> 4×50米自由泳接力)
+    short_stroke = {"自": "自由泳", "蛙": "蛙泳", "仰": "仰泳", "蝶": "蝶泳", "混": "混合泳"}
+    m_ind = re.fullmatch(r"(\d+米)([自蛙仰蝶混])", s)
+    if m_ind:
+        s = m_ind.group(1) + short_stroke[m_ind.group(2)]
+    m_rel = re.fullmatch(r"(4×\d+米)([自混])(?:接|接力)?", s)
+    if m_rel:
+        s = m_rel.group(1) + short_stroke[m_rel.group(2)] + "接力"
     # Expand common Suomei abbreviations
     abbrev = {
         "4×50米自接": "4×50米自由泳接力",
         "4×50米混接": "4×50米混合泳接力",
         "4×100米自接": "4×100米自由泳接力",
         "4×100米混接": "4×100米混合泳接力",
+        "4×200米自接": "4×200米自由泳接力",
         "4×50米自由泳": "4×50米自由泳接力",
         "4×50米混合泳": "4×50米混合泳接力",
         "4×100米自由泳": "4×100米自由泳接力",
         "4×100米混合泳": "4×100米混合泳接力",
+        "4×200米自由泳": "4×200米自由泳接力",
     }
     if s in abbrev:
         s = abbrev[s]
@@ -143,6 +153,8 @@ def read_excel_sheets_from_bytes(filename: str, content: bytes) -> Dict[str, Lis
     if lower.endswith(".xlsx") or lower.endswith(".xlsm"):
         wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True)
         for sn in wb.sheetnames:
+            if sn.startswith("_"):
+                continue
             ws = wb[sn]
             rows = []
             max_c = min(ws.max_column or 15, 20)
@@ -191,12 +203,14 @@ def parse_suomei_workbook(
         staff = ""
         contact = ""
         gender: Optional[str] = None
+        name_col: int = 1
+        sid_col: int = 0
         sheet_athletes: List[Dict[str, Any]] = []
 
         for ri, cells in enumerate(rows, 1):
             if not any(cells):
                 continue
-            c0 = cells[0].replace(" ", "")
+            c0 = re.sub(r"\s+", "", cells[0])
             # Locate first non-empty metadata value in cols 1..6
             meta_val = ""
             for x in cells[1:7]:
@@ -233,22 +247,48 @@ def parse_suomei_workbook(
                 group_raw = meta_val
                 continue
 
-            if len(cells) >= 2 and ("男子姓名" in cells[1] or cells[1] == "男子"):
-                gender = "男"
+            # Detect male/female table header row even if shifted right by a leading 序号 column
+            detected_header = False
+            for ci in range(min(5, len(cells))):
+                c_clean = re.sub(r"\s+", "", cells[ci])
+                if "男子姓名" in c_clean or c_clean == "男子":
+                    gender = "男"
+                    name_col = ci
+                    sid_col = ci - 1 if ci >= 1 else -1
+                    # Prefer explicit 学号/ID column if present to the left of name_col
+                    for sci in range(ci):
+                        sc_clean = re.sub(r"\s+", "", cells[sci])
+                        if any(k in sc_clean for k in ("学号", "ID", "编号", "证号")):
+                            sid_col = sci
+                            break
+                    detected_header = True
+                    break
+                if "女子姓名" in c_clean or c_clean == "女子":
+                    gender = "女"
+                    name_col = ci
+                    sid_col = ci - 1 if ci >= 1 else -1
+                    for sci in range(ci):
+                        sc_clean = re.sub(r"\s+", "", cells[sci])
+                        if any(k in sc_clean for k in ("学号", "ID", "编号", "证号")):
+                            sid_col = sci
+                            break
+                    detected_header = True
+                    break
+            if detected_header:
                 continue
-            if len(cells) >= 2 and ("女子姓名" in cells[1] or cells[1] == "女子"):
-                gender = "女"
-                continue
-            if c0.startswith("电子报名补充说明") or c0.startswith("备注") or "索美软件" in "".join(cells):
+
+            if c0.startswith("电子报名补充说明") or c0.startswith("备注") or c0.startswith("填报说明") or "索美软件" in "".join(cells):
                 gender = None
                 continue
 
             if gender in ("男", "女"):
-                sid = cells[0] if len(cells) > 0 else ""
-                name = re.sub(r"\s+", "", cells[1]) if len(cells) > 1 else ""
+                sid = cells[sid_col] if (0 <= sid_col < len(cells)) else ""
+                name = re.sub(r"\s+", "", cells[name_col]) if len(cells) > name_col else ""
                 if not name or name in ("男子姓名", "女子姓名", "姓名"):
                     continue
-                raw_evs = [cells[i] for i in range(2, min(7, len(cells))) if cells[i]]
+                ev_start = name_col + 1
+                ev_end = ev_start + 5
+                raw_evs = [cells[i] for i in range(ev_start, min(ev_end, len(cells))) if cells[i]]
                 norm_evs = []
                 ev_changes = []
                 for re_ev in raw_evs:
@@ -258,18 +298,18 @@ def parse_suomei_workbook(
                         if ne != re_ev:
                             ev_changes.append(f"{re_ev}→{ne}")
 
-                atype = cells[7] if len(cells) > 7 else ""
-                birth_date = cells[8] if len(cells) > 8 else ""
-                height = cells[9] if len(cells) > 9 else ""
-                weight = cells[10] if len(cells) > 10 else ""
-                bone_age = cells[11] if len(cells) > 11 else ""
+                atype = cells[ev_end] if len(cells) > ev_end else ""
+                birth_date = cells[ev_end + 1] if len(cells) > ev_end + 1 else ""
+                height = cells[ev_end + 2] if len(cells) > ev_end + 2 else ""
+                weight = cells[ev_end + 3] if len(cells) > ev_end + 3 else ""
+                bone_age = cells[ev_end + 4] if len(cells) > ev_end + 4 else ""
 
                 eff_unit_raw = unit_raw or file_unit_raw
                 unit_name, short_name = normalize_unit_name(eff_unit_raw, rel_name, strip_prefix=strip_prefix)
                 if not eff_unit_raw and unit_name:
                     notes.append(f"{rel_name} [{sn}] 单位栏为空，已从文件名推断为「{unit_name}」")
 
-                is_exh = any(kw in (group_raw + " " + atype) for kw in ("测试", "乙组", "专业组", "特招", "高水平"))
+                is_exh = any(kw in (group_raw + " " + atype) for kw in ("测试", "专业", "特招", "高水平"))
                 eff_group = group_raw.strip() if group_raw.strip() else "阳光组"
                 if eff_group == "阳光杯":
                     eff_group = "阳光组"
@@ -366,7 +406,7 @@ def preview_and_audit_workbooks(
                 "units": [],
             })
 
-    # Deduplicate identical athletes across sheets/files
+    # Deduplicate identical athletes across sheets/files, while merging complementary events when split across rows/sheets
     deduped: List[Dict[str, Any]] = []
     duplicates: List[Dict[str, Any]] = []
     seen: Dict[Tuple, Dict[str, Any]] = {}
@@ -374,15 +414,25 @@ def preview_and_audit_workbooks(
     for a in all_raw_athletes:
         key = (a["unit_name"], a["gender"], a["name"], a["student_id"], a["is_exhibition"])
         if key in seen:
-            duplicates.append({
-                "unit_name": a["unit_name"],
-                "name": a["name"],
-                "gender": a["gender"],
-                "student_id": a["student_id"],
-                "source_file": a["source_file"],
-                "source_sheet": a["source_sheet"],
-                "kept_from": f"{seen[key]['source_file']} [{seen[key]['source_sheet']}]",
-            })
+            existing = seen[key]
+            new_evs = [ev for ev in a["events"] if ev not in existing["events"]]
+            if new_evs:
+                existing["events"].extend(new_evs)
+                existing["raw_events"].extend(a["raw_events"])
+                existing["event_normalizations"].extend(a["event_normalizations"])
+                parse_notes.append(
+                    f"「{a['unit_name']}」{a['name']} 在 {a['source_file']} [{a['source_sheet']}] 的附加报项（{'、'.join(new_evs)}）已自动合并"
+                )
+            else:
+                duplicates.append({
+                    "unit_name": a["unit_name"],
+                    "name": a["name"],
+                    "gender": a["gender"],
+                    "student_id": a["student_id"],
+                    "source_file": a["source_file"],
+                    "source_sheet": a["source_sheet"],
+                    "kept_from": f"{existing['source_file']} [{existing['source_sheet']}]",
+                })
         else:
             seen[key] = a
             deduped.append(a)
@@ -394,6 +444,20 @@ def preview_and_audit_workbooks(
 
     warnings: List[Dict[str, Any]] = []
     normalization_logs: List[Dict[str, Any]] = []
+
+    for fr in file_reports:
+        if fr["status"] == "error":
+            warnings.append({
+                "level": "error",
+                "code": "FILE_READ_ERROR",
+                "message": f"文件「{fr['file']}」读取失败：{fr.get('error', '')}",
+            })
+        elif fr["raw_rows"] == 0:
+            warnings.append({
+                "level": "warning",
+                "code": "EMPTY_WORKBOOK",
+                "message": f"文件「{fr['file']}」未识别到任何运动员报名行，请核对是否为空表或表头格式不符",
+            })
 
     if duplicates:
         # Group duplicates by unit/file for cleaner display
@@ -510,7 +574,7 @@ def preview_and_audit_workbooks(
             warnings.append({
                 "level": "error",
                 "code": "UNDER_MIN_ENTRIES",
-                "message": f"第 {ev.event_no} 项 {ev.gender}子{ev.name} 阳光组仅 {off_cnt} {unit_label}（规程少于 {min_entries} {unit_label}取消并允许改项）",
+                "message": f"第 {ev.event_no} 项 {format_event_full_name(ev.gender, ev.name)} 正式组仅 {off_cnt} {unit_label}（规程少于 {min_entries} {unit_label}取消并允许改项）",
             })
         event_summary.append({
             "event_id": ev.id,
@@ -861,7 +925,7 @@ def audit_meet_entries(db: Session, meet: Meet) -> Dict[str, Any]:
             warnings.append({
                 "level": "error",
                 "code": "UNDER_MIN_ENTRIES",
-                "message": f"第 {ev.event_no} 项 {ev.gender}子{ev.name} 阳光组仅 {cnt} {unit_lbl}（少于 {min_entries} {unit_lbl}）",
+                "message": f"第 {ev.event_no} 项 {format_event_full_name(ev.gender, ev.name)} 正式组仅 {cnt} {unit_lbl}（少于 {min_entries} {unit_lbl}）",
             })
 
     return {

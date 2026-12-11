@@ -383,7 +383,7 @@ export const PaginatedProgram: React.FC<Props> = ({
           .forEach((ev: any) => {
             const total = ev.official_count + ev.exhibition_count;
             const ulbl = ev.is_relay ? '队' : '人';
-            const heatChunks = chunkArray<any>(ev.heats, 7);
+            const heatChunks = chunkArray<any>(ev.heats, ev.is_relay ? 4 : 7);
             heatChunks.forEach((hChunk, hci) => {
               blocks.push({
                 id: `heats-ev-${ev.id}-${hci}`,
@@ -437,6 +437,11 @@ export const PaginatedProgram: React.FC<Props> = ({
                                             ? o.unit_short_name
                                             : o.unit_name}
                                         </div>
+                                        {h.is_combined && o.event_short && (
+                                          <div className="text-[7pt] text-neutral-600 leading-tight">
+                                            [{o.event_short}]
+                                          </div>
+                                        )}
                                       </>
                                     ) : null}
                                   </td>

@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 from sqlalchemy.orm import Session
 
 from backend.models import Athlete, Entry, Event, Meet, Unit
+from backend.schemas import format_event_full_name
 
 
 def compute_multi_event_conflicts(db: Session, meet: Meet, min_gap: int = 2) -> Dict[str, Any]:
@@ -67,9 +68,9 @@ def compute_multi_event_conflicts(db: Session, meet: Meet, min_gap: int = 2) -> 
                         "athlete_name": ath.name,
                         "unit_name": u.name if u else "",
                         "event1_no": ev1.event_no,
-                        "event1_name": f"{ev1.gender}子{ev1.name}",
+                        "event1_name": format_event_full_name(ev1.gender, ev1.name),
                         "event2_no": ev2.event_no,
-                        "event2_name": f"{ev2.gender}子{ev2.name}",
+                        "event2_name": format_event_full_name(ev2.gender, ev2.name),
                         "event_gap": gap,
                     })
 
@@ -79,10 +80,10 @@ def compute_multi_event_conflicts(db: Session, meet: Meet, min_gap: int = 2) -> 
         matrix_pairs.append({
             "event1_id": e1,
             "event1_no": ev1.event_no,
-            "event1_name": f"{ev1.gender}子{ev1.name}",
+            "event1_name": format_event_full_name(ev1.gender, ev1.name),
             "event2_id": e2,
             "event2_no": ev2.event_no,
-            "event2_name": f"{ev2.gender}子{ev2.name}",
+            "event2_name": format_event_full_name(ev2.gender, ev2.name),
             "count": len(names),
             "athletes": names,
             "event_gap": event_pos[e2] - event_pos[e1],
@@ -92,7 +93,7 @@ def compute_multi_event_conflicts(db: Session, meet: Meet, min_gap: int = 2) -> 
 
     return {
         "events": [
-            {"id": e.id, "event_no": e.event_no, "label": f"{e.event_no}. {e.gender}子{e.name}"}
+            {"id": e.id, "event_no": e.event_no, "label": f"{e.event_no}. {format_event_full_name(e.gender, e.name)}"}
             for e in events
         ],
         "pairs": matrix_pairs,

@@ -33,7 +33,7 @@ def create_backup_zip_bytes() -> bytes:
 
 
 def restore_backup_zip_bytes(zip_bytes: bytes) -> dict:
-    """Restore SQLite database and uploads from a SwimMatric backup ZIP."""
+    """Restore SQLite database and uploads from a SwimMatric backup ZIP (Windows WAL lock-safe)."""
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
         names = zf.namelist()
         if "swimmatric.db" not in names:
@@ -44,26 +44,44 @@ def restore_backup_zip_bytes(zip_bytes: bytes) -> dict:
         if not db_data.startswith(b"SQLite format 3\x00"):
             raise ValueError("无效的 SQLite 数据库文件")
 
-        # Save safety copy of current DB first
+        ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        # Save safety snapshot of current DB via online backup API first
         if DB_PATH.exists():
             safety = DATA_DIR / f"swimmatric_before_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-            shutil.copy2(DB_PATH, safety)
+            src_cur = sqlite3.connect(str(DB_PATH), timeout=30)
+            dst_safe = sqlite3.connect(str(safety))
+            try:
+                with dst_safe:
+                    src_cur.backup(dst_safe)
+            finally:
+                dst_safe.close()
+                src_cur.close()
 
-        engine.dispose()
-        # Clean WAL/SHM sidecar files before replacing
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(str(DB_PATH) + suffix)
-            if sidecar.exists():
-                sidecar.unlink(missing_ok=True)
+        # Restore atomically via SQLite online backup API so Windows open WAL/SHM handles never fail with WinError 32
+        tmp_src = DATA_DIR / f"_restore_tmp_{ts_tag}.db"
+        try:
+            tmp_src.write_bytes(db_data)
+            engine.dispose()
+            src_new = sqlite3.connect(str(tmp_src))
+            dst_live = sqlite3.connect(str(DB_PATH), timeout=30)
+            try:
+                with dst_live:
+                    src_new.backup(dst_live)
+            finally:
+                dst_live.close()
+                src_new.close()
+            engine.dispose()
+        finally:
+            if tmp_src.exists():
+                tmp_src.unlink(missing_ok=True)
 
-        DB_PATH.write_bytes(db_data)
-
+        uploads_root = UPLOADS_DIR.resolve()
         restored_uploads = 0
         for name in names:
             if name.startswith("uploads/") and not name.endswith("/"):
                 rel = name[len("uploads/"):]
                 target = (UPLOADS_DIR / rel).resolve()
-                if str(target).startswith(str(UPLOADS_DIR.resolve())):
+                if target.is_relative_to(uploads_root):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(zf.read(name))
                     restored_uploads += 1

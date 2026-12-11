@@ -11,7 +11,7 @@ init_db()
 
 app = FastAPI(
     title="SwimMatric — 开源游泳比赛编排管理系统",
-    version="1.0.0",
+    version="1.0.1",
     description="Open-source swimming meet scheduling, seeding, manual timing, bulletins, standings & certificates.",
 )
 
@@ -32,13 +32,14 @@ app.include_router(exports.router)
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "app": "SwimMatric", "version": "1.0.0"}
+    return {"status": "ok", "app": "SwimMatric", "version": "1.0.1"}
 
 
 @app.get("/api/uploads/{filename}")
 def serve_upload(filename: str):
+    base_dir = UPLOADS_DIR.resolve()
     fp = (UPLOADS_DIR / filename).resolve()
-    if not str(fp).startswith(str(UPLOADS_DIR.resolve())) or not fp.exists():
+    if not fp.is_relative_to(base_dir) or not fp.is_file():
         raise HTTPException(404, "文件不存在")
     return FileResponse(fp)
 

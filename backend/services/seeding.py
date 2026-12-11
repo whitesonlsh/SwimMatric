@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from backend.models import Entry, Event, Heat, LaneAssignment, Meet
-from backend.schemas import parse_meet_config
+from backend.schemas import format_event_full_name, parse_meet_config
 
 
 def center_out_lane_order(lane_count: int) -> List[int]:
@@ -127,6 +127,8 @@ def seed_single_event(
     # Also remove any lane assignments for this event that might have been combined into another event's heat
     db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet.id, LaneAssignment.event_id == event.id).delete()
     event.combined_with_event_id = None
+    if event.status == "completed":
+        event.status = "active"
     db.flush()
 
     entries = (
@@ -279,15 +281,35 @@ def seed_events(
 ) -> Dict[str, Any]:
     """Seed specified events (or all active unlocked events) and update estimated schedule times."""
     rng = random.Random(random_seed)
+    all_meet_events = {
+        e.id: e
+        for e in db.query(Event).filter(Event.meet_id == meet.id, Event.status != "cancelled").all()
+    }
+
     q = db.query(Event).filter(Event.meet_id == meet.id, Event.status != "cancelled")
     if event_ids is not None:
-        q = q.filter(Event.id.in_(event_ids))
+        # If re-seeding a primary combined event, include any secondary events combined with it so they never get orphaned!
+        expanded_ids = set(event_ids)
+        for e in all_meet_events.values():
+            if e.combined_with_event_id in expanded_ids:
+                expanded_ids.add(e.id)
+        # If re-seeding a secondary event out of a primary combined event, also refresh the primary combined label/heats
+        for eid in list(event_ids):
+            ev_obj = all_meet_events.get(eid)
+            if ev_obj and ev_obj.combined_with_event_id and ev_obj.combined_with_event_id in all_meet_events:
+                expanded_ids.add(ev_obj.combined_with_event_id)
+                for sib in all_meet_events.values():
+                    if sib.combined_with_event_id == ev_obj.combined_with_event_id:
+                        expanded_ids.add(sib.id)
+        q = q.filter(Event.id.in_(list(expanded_ids)))
     events = q.order_by(Event.sort_order, Event.event_no).all()
 
     results = []
     skipped_locked = []
     for ev in events:
-        if ev.heats_locked and not force_unlocked:
+        primary_ev = all_meet_events.get(ev.combined_with_event_id) if ev.combined_with_event_id else None
+        eff_locked = bool(ev.heats_locked or (primary_ev and primary_ev.heats_locked))
+        if eff_locked and not force_unlocked:
             skipped_locked.append(ev.id)
             continue
         res = seed_single_event(db, meet, ev, rng=rng, avoid_same_unit=avoid_same_unit)
@@ -322,6 +344,25 @@ def combine_events_into_heats(
     }
     if primary_event_id not in events:
         raise ValueError("主项目不存在")
+    for e_chk in events.values():
+        if e_chk.heats_locked:
+            raise ValueError(f"项目「{format_event_full_name(e_chk.gender, e_chk.name)}」已锁定，请先解锁后再并组")
+
+    # Detach and re-seed any third-party events that were previously combined with any of `all_ids`
+    ex_partners = (
+        db.query(Event)
+        .filter(
+            Event.meet_id == meet.id,
+            Event.combined_with_event_id.in_(all_ids),
+            ~Event.id.in_(all_ids),
+        )
+        .all()
+    )
+    rng_ex = random.Random(42)
+    for ex_ev in ex_partners:
+        ex_ev.combined_with_event_id = None
+        db.flush()
+        seed_single_event(db, meet, ex_ev, rng=rng_ex)
 
     # Gather entries from all combined events
     all_entries: List[Entry] = (
@@ -337,15 +378,17 @@ def combine_events_into_heats(
         for h in db.query(Heat).filter(Heat.meet_id == meet.id, Heat.event_id == eid).all():
             db.delete(h)
         db.query(LaneAssignment).filter(LaneAssignment.meet_id == meet.id, LaneAssignment.event_id == eid).delete()
+        if events[eid].status == "completed":
+            events[eid].status = "active"
     db.flush()
 
     primary_ev = events[primary_event_id]
     primary_ev.combined_with_event_id = None
-    combined_names = [f"{primary_ev.gender}子{primary_ev.name}"]
+    combined_names = [format_event_full_name(primary_ev.gender, primary_ev.name)]
     for sid in secondary_event_ids:
         if sid in events and sid != primary_event_id:
             events[sid].combined_with_event_id = primary_event_id
-            combined_names.append(f"{events[sid].gender}子{events[sid].name}")
+            combined_names.append(format_event_full_name(events[sid].gender, events[sid].name))
 
     official = [e for e in all_entries if not e.is_exhibition]
     exhibition = [e for e in all_entries if e.is_exhibition]

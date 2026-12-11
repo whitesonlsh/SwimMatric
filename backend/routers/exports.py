@@ -30,6 +30,7 @@ from backend.services.exports_xlsx import (
 from backend.services.scoring import (
     compute_medal_table,
     compute_team_standings,
+    get_all_events_ranked_results,
     get_awards_list,
     get_event_ranked_results,
 )
@@ -166,7 +167,7 @@ def download_reg_template(meet_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/meets/{meet_id}/print-data")
-def get_print_bundle(meet_id: int, event_id: Optional[int] = None, db: Session = Depends(get_db)):
+def get_print_bundle(meet_id: int, event_id: Optional[int] = None, max_rank: int = 8, db: Session = Depends(get_db)):
     """Unified JSON payload powering instant pixel-perfect A4 browser print views (incl. full 秩序册 & 成绩册)."""
     m = _get_meet_or_404(db, meet_id)
     meet_info = _serialize_meet(db, m)
@@ -182,7 +183,7 @@ def get_print_bundle(meet_id: int, event_id: Optional[int] = None, db: Session =
     if event_id is not None:
         event_results = [get_event_ranked_results(db, m, event_id)]
     else:
-        event_results = [get_event_ranked_results(db, m, ev.id) for ev in events]
+        event_results = get_all_events_ranked_results(db, m, include_cancelled=False)
 
     # Full roster & officials for 《秩序册》 PDF print view
     units = db.query(Unit).filter(Unit.meet_id == meet_id).order_by(Unit.sort_order, Unit.id).all()
@@ -261,7 +262,7 @@ def get_print_bundle(meet_id: int, event_id: Optional[int] = None, db: Session =
         "event_results": event_results,
         "team_standings": compute_team_standings(db, m),
         "medal_table": compute_medal_table(db, m),
-        "awards": get_awards_list(db, m),
+        "awards": get_awards_list(db, m, max_rank=max_rank),
     }
 
 

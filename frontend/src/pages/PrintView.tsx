@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Printer } from 'lucide-react';
 import { api } from '../api';
 import { PaginatedProgram } from '../components/PaginatedProgram';
+import { CertificateLayout } from '../types';
+import { loadDraft } from '../utils/drafts';
 
 export type PrintMode =
   | 'program'
@@ -89,8 +91,8 @@ export const PrintView: React.FC<Props> = ({
   const [data, setData] = useState<any>(null);
 
   useEffect(() => {
-    api.getPrintData(meetId, mode === 'bulletin' ? eventId : undefined).then(setData);
-  }, [meetId, mode, eventId]);
+    api.getPrintData(meetId, mode === 'bulletin' ? eventId : undefined, maxRank).then(setData);
+  }, [meetId, mode, eventId, maxRank]);
 
   // Dynamically set document.title so Chrome "Save as PDF" proposes the exact content filename!
   useEffect(() => {
@@ -331,7 +333,9 @@ export const PrintView: React.FC<Props> = ({
                                   {o ? '□到场  □请假  □弃权' : ''}
                                 </td>
                                 <td className="py-1.5 px-1 text-center font-semibold">
-                                  {o?.is_exhibition ? '测试' : ''}
+                                  {[o?.is_exhibition ? '测试' : '', h.is_combined && o?.event_short ? o.event_short : '']
+                                    .filter(Boolean)
+                                    .join(' / ')}
                                 </td>
                               </tr>
                             );
@@ -444,7 +448,9 @@ export const PrintView: React.FC<Props> = ({
                               const o = lmap.get(ln);
                               return (
                                 <td key={ln} className="py-2.5 text-center text-[10px] text-neutral-800">
-                                  {o?.is_exhibition ? '测试' : ''}
+                                  {[o?.is_exhibition ? '测试' : '', heat.is_combined && o?.event_short ? o.event_short : '']
+                                    .filter(Boolean)
+                                    .join(' ')}
                                 </td>
                               );
                             })}
@@ -567,7 +573,7 @@ export const PrintView: React.FC<Props> = ({
             </FlowingPrintSheet>
 
             {/* All Event Results */}
-            <FlowingPrintSheet>
+            <FlowingPrintSheet pageBreakAfter>
               <h2 className="text-xl font-bold text-center text-black mb-4">比赛项目(名次)成绩表</h2>
               <div className="space-y-4">
                 {data.event_results
@@ -588,7 +594,9 @@ export const PrintView: React.FC<Props> = ({
                         <tbody>
                           {er.items.map((it: any) => (
                             <tr key={it.lane_id}>
-                              <td className="py-1 px-2 text-center font-bold">{it.overall_rank || ''}</td>
+                              <td className="py-1 px-2 text-center font-bold">
+                                {it.overall_rank ? `${it.overall_rank}${it.is_tied ? '(并)' : ''}` : ''}
+                              </td>
                               <td className="py-1 px-2 text-center font-bold">{it.name}</td>
                               <td className="py-1 px-2 text-center">{it.unit_name}</td>
                               <td className="py-1 px-2 text-center">{it.heat_rank || ''}</td>
@@ -603,6 +611,50 @@ export const PrintView: React.FC<Props> = ({
                   ))}
               </div>
             </FlowingPrintSheet>
+
+            {/* Top-8 Horizontal Summary Table */}
+            <FlowingPrintSheet>
+              <h2 className="text-xl font-bold text-center text-black mb-4">比赛项目(名次)统计表（前八名汇总）</h2>
+              <table className="bw-table text-[8pt] table-fixed">
+                <thead>
+                  <tr>
+                    <th className="py-1.5 px-1 w-24 text-center">项目</th>
+                    {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                      <th key={n} className="py-1.5 px-1 text-center">第{n}名</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.event_results.map((er: any) => {
+                    const effAdm = er.effective_admission ?? 8;
+                    return (
+                      <tr key={er.event_id} className="print-avoid-break">
+                        <td className="py-1.5 px-1 text-center font-bold">{er.full_name}</td>
+                        {[1, 2, 3, 4, 5, 6, 7, 8].map((rk) => {
+                          const bucket = (er.items || []).filter(
+                            (it: any) => !it.is_exhibition && it.overall_rank === rk && rk <= effAdm
+                          );
+                          return (
+                            <td key={rk} className="py-1 px-0.5 text-center align-middle leading-tight">
+                              {bucket.map((it: any, bi: number) => (
+                                <div key={it.lane_id} className={bi > 0 ? 'mt-1 pt-1 border-t border-dotted border-neutral-400' : ''}>
+                                  <div className="font-bold">
+                                    {it.name}
+                                    {bucket.length > 1 ? '(并)' : ''}
+                                  </div>
+                                  <div className="text-[7pt] text-neutral-700">{it.unit_short_name}</div>
+                                  <div className="font-mono">{it.result_time_str}</div>
+                                </div>
+                              ))}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </FlowingPrintSheet>
           </>
         )}
 
@@ -610,7 +662,8 @@ export const PrintView: React.FC<Props> = ({
         {(mode === 'cert_full' || mode === 'cert_overlay') &&
           (() => {
             const recs = buildCertRecords();
-            const layout = meet.config.certificate_layout;
+            const draftLayout = loadDraft<CertificateLayout>(`cert_layout_${meetId}`);
+            const layout = draftLayout || meet.config.certificate_layout;
             if (recs.length === 0) {
               return (
                 <div className="bg-white max-w-lg mx-auto p-10 rounded-xl text-center text-slate-600">
