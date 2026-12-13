@@ -165,7 +165,7 @@ export default function App() {
         </nav>
 
         <div className="p-3 border-t border-slate-800 text-[11px] text-slate-400">
-          MIT Open Source · v1.0.1
+          MIT Open Source · v1.1.0
         </div>
       </aside>
 
