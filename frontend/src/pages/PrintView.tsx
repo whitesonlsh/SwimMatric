@@ -47,6 +47,128 @@ function splitCoverTitle(name: string): string[] {
 }
 
 /**
+ * Reference-aligned (FINA / Singolym style) event results table & metadata header,
+ * shared cleanly by 《单项成绩公告单》 and 《比赛成绩册》.
+ * Strictly omits 组排名, strips date/time from session label, and hides disabled optional columns.
+ */
+const ReferenceEventResultTable: React.FC<{
+  er: any;
+  poolTag: string;
+  useShortUnit: boolean;
+  compact?: boolean;
+}> = ({ er, poolTag, useShortUnit, compact = false }) => {
+  const showRt = Boolean(er.enable_rt);
+  const splitDists: number[] = er.enable_splits && Array.isArray(er.split_distances) ? er.split_distances : [];
+  const showSplits = splitDists.length > 0;
+  const showBehind = Boolean(er.show_behind);
+  const showPoints = Boolean(er.has_points);
+  const showRemarks = Boolean(er.has_remarks);
+  const sessionShort = er.session_short || shortSessionTag(er.session_label || '');
+  const leftTop = [sessionShort, `第${er.event_no}项`].filter(Boolean).join('，');
+  const textCls = compact || splitDists.length >= 4 ? 'text-[8.5pt]' : 'text-[9.5pt]';
+
+  return (
+    <div>
+      {/* 2-row Reference Header: Left (第X场, 第Y项 / 项目名), Center (赛次), Right (日期 / 场馆) */}
+      <div className={`${compact ? 'text-[8.5pt]' : 'text-[9.5pt]'} text-black mb-1.5 space-y-0.5`}>
+        <div className="flex items-baseline justify-between">
+          <span className="font-semibold">{leftTop}</span>
+          <span className="font-mono">{er.session_date || ''}</span>
+        </div>
+        <div className="grid grid-cols-3 items-baseline">
+          <span className="font-bold">{er.full_name}</span>
+          <span className="text-center font-semibold">{er.round_type}</span>
+          <span className="text-right">
+            {er.venue || ''}
+            {poolTag}
+          </span>
+        </div>
+      </div>
+
+      <table className={`fina-table ${textCls}`}>
+        <thead>
+          <tr>
+            <th className="py-1.5 px-1.5 text-center w-10">名次</th>
+            <th className="py-1.5 px-1.5 text-center w-12">组/道</th>
+            <th className="py-1.5 px-1.5 text-left">单位</th>
+            <th className="py-1.5 px-1.5 text-left">运动员</th>
+            {showRt && <th className="py-1.5 px-1.5 text-center w-12">R.T.</th>}
+            {showSplits &&
+              splitDists.map((d) => (
+                <th key={d} className="py-1.5 px-1 text-center font-mono">
+                  {d}M
+                </th>
+              ))}
+            <th className="py-1.5 px-1.5 text-center w-16">成绩</th>
+            {showBehind && <th className="py-1.5 px-1.5 text-center w-12">落后</th>}
+            {showPoints && <th className="py-1.5 px-1.5 text-center w-10">得分</th>}
+            {showRemarks && <th className="py-1.5 px-1.5 text-left">备注</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {(er.items || []).map((it: any) => {
+            const spByDist = new Map<number, any>((it.splits || []).map((s: any) => [Number(s.distance), s]));
+            const unitCell = it.is_relay_team
+              ? it.name || it.unit_name
+              : useShortUnit
+              ? it.unit_short_name || it.unit_name
+              : it.unit_name;
+            const athleteCell = it.is_relay_team
+              ? (it.relay_members || []).map((m: any) => m.name).join('、')
+              : it.name;
+            return (
+              <tr key={it.lane_id}>
+                <td className="py-1.5 px-1.5 text-center font-bold align-top">
+                  {it.overall_rank ? `${it.overall_rank}${it.is_tied ? '(并)' : ''}` : ''}
+                </td>
+                <td className="py-1.5 px-1.5 text-center font-mono align-top">
+                  {it.heat_no ? `${it.heat_no}/${it.lane_no}` : ''}
+                </td>
+                <td className="py-1.5 px-1.5 text-left align-top">{unitCell}</td>
+                <td className="py-1.5 px-1.5 text-left font-semibold align-top">{athleteCell}</td>
+                {showRt && (
+                  <td className="py-1.5 px-1.5 text-center font-mono align-top">
+                    {it.reaction_time_str || ''}
+                  </td>
+                )}
+                {showSplits &&
+                  splitDists.map((d) => {
+                    const sp = spByDist.get(d);
+                    return (
+                      <td key={d} className="py-1 px-1 text-center font-mono leading-tight align-top">
+                        {sp ? (
+                          <>
+                            <div>{sp.cum_str}</div>
+                            {sp.lap_str && <div className="text-[7.5pt] text-neutral-700">({sp.lap_str})</div>}
+                          </>
+                        ) : null}
+                      </td>
+                    );
+                  })}
+                <td className="py-1.5 px-1.5 text-center font-mono font-bold align-top">
+                  {it.result_time_str}
+                </td>
+                {showBehind && (
+                  <td className="py-1.5 px-1.5 text-center font-mono align-top">
+                    {it.behind_str || ''}
+                  </td>
+                )}
+                {showPoints && (
+                  <td className="py-1.5 px-1.5 text-center align-top">{it.points ? it.points : ''}</td>
+                )}
+                {showRemarks && (
+                  <td className="py-1.5 px-1.5 text-left align-top">{it.remark}</td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+};
+
+/**
  * Wraps flowing multi-page monochrome content in a table-head/foot spacer so that with
  * `@page { margin: 0; }` (which completely suppresses browser URL/date/title chrome),
  * EVERY printed page still has crisp 13mm top/bottom margins.
@@ -231,53 +353,31 @@ export const PrintView: React.FC<Props> = ({
           />
         )}
 
-        {/* ======================== 1. A4 SINGLE / ALL EVENT BULLETINS (Monochrome) ======================== */}
+        {/* ======================== 1. A4 SINGLE / ALL EVENT BULLETINS (Monochrome, Reference-aligned) ======================== */}
         {mode === 'bulletin' &&
           data.event_results
             .filter((er: any) => eventId || er.items?.some((it: any) => it.status !== 'PENDING'))
             .map((er: any, idx: number, arr: any[]) => (
               <FlowingPrintSheet key={er.event_id} pageBreakAfter={idx < arr.length - 1}>
-                <div className="text-center border-b border-black pb-3 mb-4">
-                  <div className="text-base font-bold text-black">{meet.name}</div>
-                  <div className="text-2xl font-bold tracking-[0.25em] text-black mt-1">单项成绩公告单</div>
-                  <div className="text-sm font-bold text-black mt-2">
-                    {er.session_label ? `${er.session_label}　` : ''}
-                    第 {er.event_no} 项：{er.full_name}（{er.round_type}）{poolTag}
+                <div className="text-center pb-2 mb-2">
+                  <div className="text-[12pt] font-bold text-black">{meet.name}</div>
+                  <div className="text-[16pt] font-bold tracking-[0.2em] text-black mt-0.5">汇总成绩公告</div>
+                </div>
+
+                <ReferenceEventResultTable er={er} poolTag={poolTag} useShortUnit={useShortUnit} />
+
+                <div className="mt-5 border border-black px-3 py-2 text-[8.5pt] text-black space-y-1">
+                  <div className="font-bold">注释：</div>
+                  <div className="flex flex-wrap gap-x-6 gap-y-0.5">
+                    {er.enable_rt && <span>R.T.-出发时间</span>}
+                    <span>DNS-弃权</span>
+                    <span>DSQ-犯规</span>
                   </div>
                 </div>
 
-                <table className="bw-table text-sm">
-                  <thead>
-                    <tr>
-                      {['名次', '姓名', '代表队', '组/道', '成绩', '得分', '备注'].map((h) => (
-                        <th key={h} className="py-2 px-2 text-center">{h}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {er.items.map((it: any) => (
-                      <tr key={it.lane_id}>
-                        <td className="py-1.5 px-2 text-center font-bold">
-                          {it.overall_rank ? `${it.overall_rank}${it.is_tied ? '(并列)' : ''}` : ''}
-                        </td>
-                        <td className="py-1.5 px-2 text-center font-bold">{it.name}</td>
-                        <td className="py-1.5 px-2 text-center">{it.unit_name}</td>
-                        <td className="py-1.5 px-2 text-center text-xs">
-                          {it.heat_no}组{it.lane_no}道
-                        </td>
-                        <td className="py-1.5 px-2 text-center font-mono font-bold text-base">
-                          {it.result_time_str}
-                        </td>
-                        <td className="py-1.5 px-2 text-center font-semibold">{it.points ? it.points : ''}</td>
-                        <td className="py-1.5 px-2 text-center text-xs">{it.remark}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-
-                <div className="mt-8 flex justify-between text-xs text-black">
-                  <span>记录员：____________________</span>
-                  <span>总裁判长审核签字：____________________</span>
+                <div className="mt-4 flex justify-between text-[8.5pt] text-black">
+                  <span>记录员：__________________</span>
+                  <span>总裁判长审核签字：__________________</span>
                   <span>公告时间：____________</span>
                 </div>
               </FlowingPrintSheet>
@@ -324,7 +424,9 @@ export const PrintView: React.FC<Props> = ({
                                 <td className="py-1.5 px-2 text-center font-mono text-[11px]">
                                   {o
                                     ? o.is_relay_team
-                                      ? o.relay_members.map((m: any) => m.name).join('、')
+                                      ? o.relay_members?.length > 0
+                                        ? o.relay_members.map((m: any) => m.name).join('、')
+                                        : '1棒____ 2棒____ 3棒____ 4棒____'
                                       : o.student_id
                                     : ''}
                                 </td>
@@ -572,41 +674,20 @@ export const PrintView: React.FC<Props> = ({
               </table>
             </FlowingPrintSheet>
 
-            {/* All Event Results */}
+            {/* All Event Results (Reference-aligned, no 组排名 column) */}
             <FlowingPrintSheet pageBreakAfter>
               <h2 className="text-xl font-bold text-center text-black mb-4">比赛项目(名次)成绩表</h2>
-              <div className="space-y-4">
+              <div className="space-y-6">
                 {data.event_results
                   .filter((er: any) => er.items?.length > 0)
                   .map((er: any) => (
                     <div key={er.event_id} className="print-avoid-break">
-                      <div className="font-bold text-xs text-black mb-1">
-                        {er.event_no}、{er.full_name}  {er.round_type}
-                      </div>
-                      <table className="bw-table text-xs">
-                        <thead>
-                          <tr>
-                            {['名次', '姓名', '代表队', '组名次', '成绩', '得分', '备注'].map((h) => (
-                              <th key={h} className="py-1 px-2 text-center">{h}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {er.items.map((it: any) => (
-                            <tr key={it.lane_id}>
-                              <td className="py-1 px-2 text-center font-bold">
-                                {it.overall_rank ? `${it.overall_rank}${it.is_tied ? '(并)' : ''}` : ''}
-                              </td>
-                              <td className="py-1 px-2 text-center font-bold">{it.name}</td>
-                              <td className="py-1 px-2 text-center">{it.unit_name}</td>
-                              <td className="py-1 px-2 text-center">{it.heat_rank || ''}</td>
-                              <td className="py-1 px-2 text-center font-mono font-bold">{it.result_time_str}</td>
-                              <td className="py-1 px-2 text-center">{it.points ? it.points : ''}</td>
-                              <td className="py-1 px-2 text-center">{it.remark}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                      <ReferenceEventResultTable
+                        er={er}
+                        poolTag={poolTag}
+                        useShortUnit={useShortUnit}
+                        compact
+                      />
                     </div>
                   ))}
               </div>

@@ -69,6 +69,31 @@ export default function App() {
     refreshMeets();
   }, []);
 
+  // Auto-reload if the local SwimMatric server was updated & restarted while this browser tab stayed open
+  useEffect(() => {
+    let initialBuildId: string | null = null;
+    const checkBuild = async () => {
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const bid = data?.build_id;
+        if (!bid) return;
+        if (initialBuildId === null) {
+          initialBuildId = bid;
+        } else if (bid !== initialBuildId) {
+          window.location.reload();
+        }
+      } catch {
+        // Ignore transient disconnect while server restarts
+      }
+    };
+    checkBuild();
+    const onFocus = () => checkBuild();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
+
   const activeMeet = meets.find((m) => m.id === activeMeetId) || null;
 
   if (printState && activeMeet) {

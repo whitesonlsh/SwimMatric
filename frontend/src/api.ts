@@ -1,5 +1,6 @@
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    cache: 'no-store',
     headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
     ...options,
   });
@@ -69,13 +70,25 @@ export const api = {
     request<any>(`/api/meets/${meetId}/entries/${entryId}/split-relay?team_size=${teamSize}`, { method: 'POST' }),
 
   // Import & Audit & Conflicts
-  previewUpload: (meetId: number, files: Array<{ file: File; relPath?: string }>) => {
+  previewUpload: (
+    meetId: number,
+    files: Array<{ file: File; relPath?: string }>,
+    existingPreview?: any
+  ) => {
     const fd = new FormData();
     files.forEach(({ file, relPath }) => fd.append('files', file, relPath || file.name));
+    if (existingPreview) {
+      fd.append('existing_preview_json', JSON.stringify(existingPreview));
+    }
     return request<any>(`/api/meets/${meetId}/import/preview-upload`, { method: 'POST', body: fd });
   },
   previewFolder: (meetId: number, folder_path: string) =>
     request<any>(`/api/meets/${meetId}/import/preview-folder`, { method: 'POST', body: JSON.stringify({ folder_path }) }),
+  reauditImportPreview: (meetId: number, preview_data: any, remove_files: string[]) =>
+    request<{ preview: any }>(`/api/meets/${meetId}/import/reaudit`, {
+      method: 'POST',
+      body: JSON.stringify({ preview_data, remove_files }),
+    }),
   commitImport: (meetId: number, preview_data: any, replace_existing: boolean, auto_split_relay_teams: boolean) =>
     request<any>(`/api/meets/${meetId}/import/commit`, {
       method: 'POST',

@@ -21,6 +21,30 @@
   font-weight: 700;
 }
 
+/* FINA / Singolym-style crisp monochrome three-line result table */
+.fina-table {
+  width: 100%;
+  border-collapse: collapse;
+  color: #000000;
+}
+.fina-table thead tr {
+  border-top: 1.2pt solid #000000;
+  border-bottom: 0.8pt solid #000000;
+}
+.fina-table thead th {
+  font-weight: 700;
+  background-color: transparent;
+}
+.fina-table tbody {
+  border-bottom: 1.2pt solid #000000;
+}
+.fina-table tbody td {
+  border-bottom: 0.3pt solid #e5e5e5;
+}
+.fina-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
 /* Pixel-perfect A4 print mode: pure white canvas, zero gray bleed, zero browser URL/header chrome */
 @media print {
   html,

@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import os
 import re
 from collections import defaultdict
@@ -179,14 +180,16 @@ def parse_suomei_workbook(
     rel_name: str,
     sheets: Dict[str, List[List[str]]],
     strip_prefix: str = "",
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
     """
     Parse one Suomei-format Excel workbook (supports 1..N sheets, male/female blocks,
-    inherited unit names across sheets, sparse event columns, exhibition group detection).
-    Returns (athletes_rows, units_meta, parse_notes).
+    dedicated unit-level relay registration block, inherited unit names across sheets,
+    sparse event columns, exhibition group detection).
+    Returns (athletes_rows, units_meta, relay_regs, parse_notes).
     """
     athletes: List[Dict[str, Any]] = []
     units_meta: List[Dict[str, Any]] = []
+    relay_regs: List[Dict[str, Any]] = []
     notes: List[str] = []
 
     file_unit_raw = ""
@@ -203,9 +206,12 @@ def parse_suomei_workbook(
         staff = ""
         contact = ""
         gender: Optional[str] = None
+        in_relay_block = False
+        relay_cols: Dict[str, int] = {}
         name_col: int = 1
         sid_col: int = 0
         sheet_athletes: List[Dict[str, Any]] = []
+        sheet_relays: List[Dict[str, Any]] = []
 
         for ri, cells in enumerate(rows, 1):
             if not any(cells):
@@ -247,15 +253,44 @@ def parse_suomei_workbook(
                 group_raw = meta_val
                 continue
 
+            # Detect dedicated unit-level relay registration table header (must have separate event + count columns)
+            cleaned_cells = [re.sub(r"\s+", "", c) for c in cells]
+            ev_col_idx = next((i for i, c in enumerate(cleaned_cells[:6]) if "接力项目" in c and "报名（" not in c), -1)
+            cnt_col_idx = next(
+                (
+                    i
+                    for i, c in enumerate(cleaned_cells[:8])
+                    if i != ev_col_idx
+                    and "成绩" not in c
+                    and any(k in c for k in ("报队数", "队数", "是否报名", "报名"))
+                ),
+                -1,
+            )
+            if ev_col_idx >= 0 and cnt_col_idx >= 0:
+                gender = None
+                in_relay_block = True
+                relay_cols = {"event": ev_col_idx, "count": cnt_col_idx}
+                for ci, cc in enumerate(cleaned_cells):
+                    if ci in (ev_col_idx, cnt_col_idx):
+                        continue
+                    if "性别" in cc and "gender" not in relay_cols:
+                        relay_cols["gender"] = ci
+                    elif "成绩" in cc and "seed" not in relay_cols:
+                        relay_cols["seed"] = ci
+                    elif ("类型" in cc or "组别" in cc) and "type" not in relay_cols:
+                        relay_cols["type"] = ci
+                continue
+
             # Detect male/female table header row even if shifted right by a leading 序号 column
+            # (While inside the dedicated relay block, bare '男子'/'女子' is the relay gender column, not an athlete header!)
             detected_header = False
             for ci in range(min(5, len(cells))):
                 c_clean = re.sub(r"\s+", "", cells[ci])
-                if "男子姓名" in c_clean or c_clean == "男子":
+                if "男子姓名" in c_clean or (not in_relay_block and c_clean == "男子"):
                     gender = "男"
+                    in_relay_block = False
                     name_col = ci
                     sid_col = ci - 1 if ci >= 1 else -1
-                    # Prefer explicit 学号/ID column if present to the left of name_col
                     for sci in range(ci):
                         sc_clean = re.sub(r"\s+", "", cells[sci])
                         if any(k in sc_clean for k in ("学号", "ID", "编号", "证号")):
@@ -263,8 +298,9 @@ def parse_suomei_workbook(
                             break
                     detected_header = True
                     break
-                if "女子姓名" in c_clean or c_clean == "女子":
+                if "女子姓名" in c_clean or (not in_relay_block and c_clean == "女子"):
                     gender = "女"
+                    in_relay_block = False
                     name_col = ci
                     sid_col = ci - 1 if ci >= 1 else -1
                     for sci in range(ci):
@@ -279,6 +315,58 @@ def parse_suomei_workbook(
 
             if c0.startswith("电子报名补充说明") or c0.startswith("备注") or c0.startswith("填报说明") or "索美软件" in "".join(cells):
                 gender = None
+                in_relay_block = False
+                continue
+
+            if in_relay_block and "event" in relay_cols:
+                ev_raw = cells[relay_cols["event"]] if relay_cols["event"] < len(cells) else ""
+                if not ev_raw:
+                    continue
+                cnt_raw = cells[relay_cols["count"]] if ("count" in relay_cols and relay_cols["count"] < len(cells)) else ""
+                cnt_clean = re.sub(r"\s+", "", cnt_raw)
+                if not cnt_clean or cnt_clean in ("0", "否", "不报", "无", "-"):
+                    continue
+                if cnt_clean in ("是", "报", "报名", "√", "✓", "Y", "y", "true", "True"):
+                    team_count = 1
+                else:
+                    m_cnt = re.search(r"\d+", cnt_clean)
+                    team_count = int(m_cnt.group(0)) if m_cnt else 0
+                if team_count <= 0:
+                    continue
+
+                g_raw = cells[relay_cols["gender"]] if ("gender" in relay_cols and relay_cols["gender"] < len(cells)) else ""
+                if "男" in g_raw and "女" in g_raw or "混合" in g_raw or "男女" in ev_raw or "混合" in ev_raw and "混合泳" not in ev_raw.replace("男女混合", ""):
+                    rg = "混合"
+                elif "男" in g_raw or ev_raw.startswith(("男子", "男")):
+                    rg = "男"
+                elif "女" in g_raw or ev_raw.startswith(("女子", "女")):
+                    rg = "女"
+                else:
+                    rg = "混合"
+
+                ev_norm = normalize_event_name(ev_raw)
+                if not ev_norm:
+                    continue
+                rtype = cells[relay_cols["type"]] if ("type" in relay_cols and relay_cols["type"] < len(cells)) else ""
+                seed_str = cells[relay_cols["seed"]] if ("seed" in relay_cols and relay_cols["seed"] < len(cells)) else ""
+                eff_unit_raw = unit_raw or file_unit_raw
+                unit_name, short_name = normalize_unit_name(eff_unit_raw, rel_name, strip_prefix=strip_prefix)
+                is_exh = any(kw in (group_raw + " " + rtype) for kw in ("测试", "专业", "特招", "高水平"))
+                eff_group = group_raw.strip() if group_raw.strip() else "阳光组"
+                if eff_group == "阳光杯":
+                    eff_group = "阳光组"
+                sheet_relays.append({
+                    "source_file": rel_name,
+                    "source_sheet": sn,
+                    "unit_name": unit_name or "未命名单位",
+                    "unit_short_name": short_name or unit_name or "未命名单位",
+                    "group_name": eff_group,
+                    "is_exhibition": is_exh,
+                    "gender": rg,
+                    "event_name": ev_norm,
+                    "team_count": team_count,
+                    "seed_time_str": seed_str,
+                })
                 continue
 
             if gender in ("男", "女"):
@@ -335,10 +423,11 @@ def parse_suomei_workbook(
                     "bone_age": bone_age,
                 })
 
-        if sheet_athletes:
+        if sheet_athletes or sheet_relays:
             eff_u_raw = unit_raw or file_unit_raw
             u_name, u_short = normalize_unit_name(eff_u_raw, rel_name, strip_prefix=strip_prefix)
             units_meta.append({
+                "source_file": rel_name,
                 "unit_name": u_name or "未命名单位",
                 "short_name": u_short or u_name or "未命名单位",
                 "leader": leader or file_leader,
@@ -347,23 +436,22 @@ def parse_suomei_workbook(
                 "contact": contact or file_contact,
             })
             athletes.extend(sheet_athletes)
+            relay_regs.extend(sheet_relays)
 
-    return athletes, units_meta, list(dict.fromkeys(notes))
+    return athletes, units_meta, relay_regs, list(dict.fromkeys(notes))
 
 
-def preview_and_audit_workbooks(
+def _audit_and_build_preview(
     db: Session,
     meet: Meet,
-    files: List[Tuple[str, bytes]],
-    strip_prefix: Optional[str] = None,
+    raw_athletes: List[Dict[str, Any]],
+    raw_units_meta: List[Dict[str, Any]],
+    raw_relay_regs: List[Dict[str, Any]],
+    file_reports: List[Dict[str, Any]],
+    raw_parse_notes: List[Dict[str, str]],
 ) -> Dict[str, Any]:
-    """
-    Parse multiple Excel workbooks, deduplicate identical rows across sheets/files,
-    and run full competition rule audit against `meet` config and events.
-    """
+    """Deduplicate raw parsed records and run full competition rule audit against `meet` config and events."""
     cfg = parse_meet_config(meet.config_json)
-    eff_prefix = strip_prefix if strip_prefix is not None else cfg.get("strip_school_prefix", "")
-
     meet_events = (
         db.query(Event)
         .filter(Event.meet_id == meet.id)
@@ -372,46 +460,30 @@ def preview_and_audit_workbooks(
     )
     valid_event_set = {(e.gender, e.name): e for e in meet_events}
 
-    all_raw_athletes: List[Dict[str, Any]] = []
     units_merged: Dict[str, Dict[str, Any]] = {}
-    parse_notes: List[str] = []
-    file_reports: List[Dict[str, Any]] = []
+    for um in raw_units_meta:
+        un = um["unit_name"]
+        if un not in units_merged:
+            units_merged[un] = {k: v for k, v in um.items() if k != "source_file"}
+        else:
+            for k in ("leader", "coach", "staff", "contact"):
+                if not units_merged[un].get(k) and um.get(k):
+                    units_merged[un][k] = um[k]
 
-    for rel_name, content in files:
-        try:
-            sheets = read_excel_sheets_from_bytes(rel_name, content)
-            aths, u_metas, notes = parse_suomei_workbook(rel_name, sheets, strip_prefix=eff_prefix)
-            all_raw_athletes.extend(aths)
-            parse_notes.extend(notes)
-            for um in u_metas:
-                un = um["unit_name"]
-                if un not in units_merged:
-                    units_merged[un] = dict(um)
-                else:
-                    for k in ("leader", "coach", "staff", "contact"):
-                        if not units_merged[un].get(k) and um.get(k):
-                            units_merged[un][k] = um[k]
-            file_reports.append({
-                "file": rel_name,
-                "status": "ok",
-                "raw_rows": len(aths),
-                "units": sorted(set(a["unit_name"] for a in aths)),
-            })
-        except Exception as exc:
-            file_reports.append({
-                "file": rel_name,
-                "status": "error",
-                "error": str(exc),
-                "raw_rows": 0,
-                "units": [],
-            })
+    parse_notes: List[str] = [n["text"] for n in raw_parse_notes]
 
     # Deduplicate identical athletes across sheets/files, while merging complementary events when split across rows/sheets
     deduped: List[Dict[str, Any]] = []
     duplicates: List[Dict[str, Any]] = []
     seen: Dict[Tuple, Dict[str, Any]] = {}
 
-    for a in all_raw_athletes:
+    for a_orig in raw_athletes:
+        a = {
+            **a_orig,
+            "events": list(a_orig.get("events", [])),
+            "raw_events": list(a_orig.get("raw_events", [])),
+            "event_normalizations": list(a_orig.get("event_normalizations", [])),
+        }
         key = (a["unit_name"], a["gender"], a["name"], a["student_id"], a["is_exhibition"])
         if key in seen:
             existing = seen[key]
@@ -452,15 +524,14 @@ def preview_and_audit_workbooks(
                 "code": "FILE_READ_ERROR",
                 "message": f"文件「{fr['file']}」读取失败：{fr.get('error', '')}",
             })
-        elif fr["raw_rows"] == 0:
+        elif fr["raw_rows"] == 0 and fr.get("relay_rows", 0) == 0:
             warnings.append({
                 "level": "warning",
                 "code": "EMPTY_WORKBOOK",
-                "message": f"文件「{fr['file']}」未识别到任何运动员报名行，请核对是否为空表或表头格式不符",
+                "message": f"文件「{fr['file']}」未识别到任何运动员或接力报名行，请核对是否为空表或表头格式不符",
             })
 
     if duplicates:
-        # Group duplicates by unit/file for cleaner display
         by_dup_unit = defaultdict(int)
         for d in duplicates:
             by_dup_unit[d["unit_name"]] += 1
@@ -476,8 +547,9 @@ def preview_and_audit_workbooks(
     unit_ev_exh: Dict[Tuple[str, str, str], List[str]] = defaultdict(list)
     event_official_counts: Dict[Tuple[str, str], int] = defaultdict(int)
     event_exh_counts: Dict[Tuple[str, str], int] = defaultdict(int)
-    relay_official_units: Dict[Tuple[str, str], Dict[str, List[str]]] = defaultdict(lambda: defaultdict(list))
-    relay_exh_units: Dict[Tuple[str, str], Dict[str, List[str]]] = defaultdict(lambda: defaultdict(list))
+    relay_official_units: Dict[Tuple[str, str], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    relay_exh_units: Dict[Tuple[str, str], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    relay_athlete_mentions_exh: Dict[Tuple[str, str, str], List[str]] = defaultdict(list)
 
     for a in deduped:
         if a["event_normalizations"]:
@@ -487,7 +559,6 @@ def preview_and_audit_workbooks(
                 "changes": a["event_normalizations"],
             })
 
-        # Deduplicate duplicate event on same athlete
         unique_evs = list(dict.fromkeys(a["events"]))
         if len(unique_evs) < len(a["events"]):
             warnings.append({
@@ -523,17 +594,48 @@ def preview_and_audit_workbooks(
             if a["is_exhibition"]:
                 unit_ev_exh[(a["unit_name"], a["gender"], ev)].append(a["name"])
                 if is_relay:
-                    relay_exh_units[(a["gender"], ev)][a["unit_name"]].append(a["name"])
+                    relay_exh_units[(a["gender"], ev)][a["unit_name"]] = max(
+                        relay_exh_units[(a["gender"], ev)][a["unit_name"]], 1
+                    )
+                    relay_athlete_mentions_exh[(a["unit_name"], a["gender"], ev)].append(a["name"])
                 else:
                     event_exh_counts[(a["gender"], ev)] += 1
             else:
                 unit_ev_official[(a["unit_name"], a["gender"], ev)].append(a["name"])
                 if is_relay:
-                    relay_official_units[(a["gender"], ev)][a["unit_name"]].append(a["name"])
+                    relay_official_units[(a["gender"], ev)][a["unit_name"]] = max(
+                        relay_official_units[(a["gender"], ev)][a["unit_name"]], 1
+                    )
                 else:
                     event_official_counts[(a["gender"], ev)] += 1
 
-    # Per-unit per-event quota & relay size
+    # Dedicated unit-level relay registrations (from updated Excel template)
+    deduped_relays: List[Dict[str, Any]] = []
+    seen_relay_keys: Dict[Tuple, Dict[str, Any]] = {}
+    for rr in raw_relay_regs:
+        rkey = (rr["unit_name"], rr["gender"], rr["event_name"], bool(rr["is_exhibition"]))
+        if rkey in seen_relay_keys:
+            seen_relay_keys[rkey]["team_count"] = max(seen_relay_keys[rkey]["team_count"], int(rr.get("team_count", 1)))
+        else:
+            cp = dict(rr)
+            seen_relay_keys[rkey] = cp
+            deduped_relays.append(cp)
+
+    for rr in deduped_relays:
+        ev_key = (rr["gender"], rr["event_name"])
+        if valid_event_set and ev_key not in valid_event_set:
+            warnings.append({
+                "level": "error",
+                "code": "UNKNOWN_EVENT",
+                "message": f"「{rr['unit_name']}」接力报项「{format_event_full_name(rr['gender'], rr['event_name'])}」不在当前赛事赛程中",
+            })
+        cnt = max(1, int(rr.get("team_count", 1)))
+        if rr["is_exhibition"]:
+            relay_exh_units[ev_key][rr["unit_name"]] = max(relay_exh_units[ev_key][rr["unit_name"]], cnt)
+        else:
+            relay_official_units[ev_key][rr["unit_name"]] = max(relay_official_units[ev_key][rr["unit_name"]], cnt)
+
+    # Per-unit per-event individual quota check (no longer warning on relay member count since relays are unit-based!)
     for (u, g, ev), names in sorted(unit_ev_official.items()):
         if "接力" not in ev and len(names) > max_unit_ev:
             warnings.append({
@@ -541,19 +643,13 @@ def preview_and_audit_workbooks(
                 "code": "OVER_UNIT_QUOTA",
                 "message": f"「{u}」在 {g}子{ev} 报了 {len(names)} 人（限 {max_unit_ev} 人）：{'、'.join(names)}",
             })
-        if "接力" in ev and len(names) != 4:
-            warnings.append({
-                "level": "warning",
-                "code": "RELAY_SIZE_MISMATCH",
-                "message": f"「{u}」{g}子{ev} 报名人数为 {len(names)} 人（标准 4 人）：{'、'.join(names)}",
-            })
 
-    for (u, g, ev), names in sorted(unit_ev_exh.items()):
-        if "接力" in ev and len(names) != 4:
+    for (u, g, ev), names in sorted(relay_athlete_mentions_exh.items()):
+        if len(names) > 4:
             warnings.append({
                 "level": "info",
                 "code": "EXHIBITION_RELAY_SIZE",
-                "message": f"「{u}（测试组）」{g}子{ev} 报了 {len(names)} 人（导入时可选择按 1 队或每 4 人拆分为多队）：{'、'.join(names)}",
+                "message": f"「{u}（测试组）」{g}子{ev} 原表有 {len(names)} 人勾报接力（导入时可按 1 队或每 4 人拆分为多队，均不绑定具体棒次）",
             })
 
     # Event summary & < 3 entries check
@@ -561,8 +657,8 @@ def preview_and_audit_workbooks(
     for ev in meet_events:
         key = (ev.gender, ev.name)
         if ev.is_relay:
-            off_cnt = len(relay_official_units.get(key, {}))
-            exh_cnt = len(relay_exh_units.get(key, {}))
+            off_cnt = sum(relay_official_units.get(key, {}).values())
+            exh_cnt = sum(relay_exh_units.get(key, {}).values())
             unit_label = "队"
         else:
             off_cnt = event_official_counts.get(key, 0)
@@ -591,13 +687,18 @@ def preview_and_audit_workbooks(
         "files": file_reports,
         "units": list(units_merged.values()),
         "athletes": deduped,
+        "relay_registrations": deduped_relays,
+        "raw_athletes": raw_athletes,
+        "raw_units_meta": raw_units_meta,
+        "raw_relay_regs": raw_relay_regs,
+        "raw_parse_notes": raw_parse_notes,
         "duplicates_removed": duplicates,
         "event_summary": event_summary,
         "warnings": warnings,
         "parse_notes": parse_notes,
         "normalization_logs": normalization_logs,
         "stats": {
-            "file_count": len(files),
+            "file_count": len(file_reports),
             "unit_count": len(units_merged),
             "total_athletes": len(deduped),
             "official_athletes": sum(1 for a in deduped if not a["is_exhibition"]),
@@ -607,6 +708,130 @@ def preview_and_audit_workbooks(
             "warning_count": sum(1 for w in warnings if w["level"] == "warning"),
         },
     }
+
+
+def preview_and_audit_workbooks(
+    db: Session,
+    meet: Meet,
+    files: List[Tuple[str, bytes]],
+    strip_prefix: Optional[str] = None,
+    existing_preview: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Parse multiple Excel workbooks (optionally merging with an existing preview),
+    deduplicate identical rows across sheets/files, and run full competition rule audit.
+    """
+    cfg = parse_meet_config(meet.config_json)
+    eff_prefix = strip_prefix if strip_prefix is not None else cfg.get("strip_school_prefix", "")
+
+    all_raw_athletes: List[Dict[str, Any]] = []
+    all_raw_units_meta: List[Dict[str, Any]] = []
+    all_raw_relay_regs: List[Dict[str, Any]] = []
+    raw_parse_notes: List[Dict[str, str]] = []
+    file_reports: List[Dict[str, Any]] = []
+
+    if existing_preview:
+        incoming_names = {rel_name for rel_name, _ in files}
+        # Preserve previous files unless overwritten by a newly uploaded file with the exact same name
+        all_raw_athletes.extend(
+            a for a in (existing_preview.get("raw_athletes") or existing_preview.get("athletes") or [])
+            if a.get("source_file") not in incoming_names
+        )
+        all_raw_units_meta.extend(
+            u for u in (existing_preview.get("raw_units_meta") or [])
+            if u.get("source_file") not in incoming_names
+        )
+        all_raw_relay_regs.extend(
+            r for r in (existing_preview.get("raw_relay_regs") or existing_preview.get("relay_registrations") or [])
+            if r.get("source_file") not in incoming_names
+        )
+        raw_parse_notes.extend(
+            n for n in (existing_preview.get("raw_parse_notes") or [])
+            if isinstance(n, dict) and n.get("source_file") not in incoming_names
+        )
+        file_reports.extend(
+            fr for fr in (existing_preview.get("files") or [])
+            if fr.get("file") not in incoming_names
+        )
+
+    for rel_name, content in files:
+        try:
+            sheets = read_excel_sheets_from_bytes(rel_name, content)
+            aths, u_metas, r_regs, notes = parse_suomei_workbook(rel_name, sheets, strip_prefix=eff_prefix)
+            all_raw_athletes.extend(aths)
+            all_raw_units_meta.extend(u_metas)
+            all_raw_relay_regs.extend(r_regs)
+            for nt in notes:
+                raw_parse_notes.append({"source_file": rel_name, "text": nt})
+            units_in_file = sorted(set([a["unit_name"] for a in aths] + [r["unit_name"] for r in r_regs]))
+            file_reports.append({
+                "file": rel_name,
+                "status": "ok",
+                "raw_rows": len(aths),
+                "relay_rows": len(r_regs),
+                "units": units_in_file,
+            })
+        except Exception as exc:
+            file_reports.append({
+                "file": rel_name,
+                "status": "error",
+                "error": str(exc),
+                "raw_rows": 0,
+                "relay_rows": 0,
+                "units": [],
+            })
+
+    return _audit_and_build_preview(
+        db,
+        meet,
+        all_raw_athletes,
+        all_raw_units_meta,
+        all_raw_relay_regs,
+        file_reports,
+        raw_parse_notes,
+    )
+
+
+def reaudit_preview_excluding_files(
+    db: Session,
+    meet: Meet,
+    preview_data: Dict[str, Any],
+    remove_files: List[str],
+) -> Optional[Dict[str, Any]]:
+    """Remove specific staged file(s) from a preview payload and re-run deduplication & audit."""
+    drop = set(remove_files or [])
+    rem_reports = [fr for fr in (preview_data.get("files") or []) if fr.get("file") not in drop]
+    if not rem_reports:
+        return None
+    rem_athletes = [
+        a for a in (preview_data.get("raw_athletes") or preview_data.get("athletes") or [])
+        if a.get("source_file") not in drop
+    ]
+    rem_units = [
+        u for u in (preview_data.get("raw_units_meta") or [])
+        if u.get("source_file") not in drop
+    ]
+    if not rem_units and preview_data.get("units"):
+        # Fallback for old cached drafts without raw_units_meta
+        kept_unit_names = {a["unit_name"] for a in rem_athletes}
+        rem_units = [u for u in preview_data["units"] if u.get("unit_name") in kept_unit_names]
+    rem_relays = [
+        r for r in (preview_data.get("raw_relay_regs") or preview_data.get("relay_registrations") or [])
+        if r.get("source_file") not in drop
+    ]
+    rem_notes = [
+        n for n in (preview_data.get("raw_parse_notes") or [])
+        if isinstance(n, dict) and n.get("source_file") not in drop
+    ]
+    return _audit_and_build_preview(
+        db,
+        meet,
+        rem_athletes,
+        rem_units,
+        rem_relays,
+        rem_reports,
+        rem_notes,
+    )
 
 
 def scan_local_folder_files(folder_path: str) -> List[Tuple[str, bytes]]:
@@ -792,9 +1017,41 @@ def commit_import_preview(
                     existing_ind_entries.add((ev.id, ath.id))
                     created_entries += 1
 
-    # Build relay team entries
-    units_by_id = {u.id: u for u in units_by_name.values()}
+    # Build relay team entries (unit-based: default to empty relay_members_json so lineups are submitted before the race!)
+    relay_team_counts: Dict[Tuple[int, int, int, bool], int] = {}
+    relay_seed_map: Dict[Tuple[int, int, int, bool], str] = {}
+
     for (ev_id, unit_id, grp_id, is_exh), members in relay_buckets.items():
+        cnt = math.ceil(len(members) / 4) if (auto_split_relay_teams and len(members) > 4) else 1
+        relay_team_counts[(ev_id, unit_id, grp_id, is_exh)] = max(
+            relay_team_counts.get((ev_id, unit_id, grp_id, is_exh), 0), cnt
+        )
+
+    # Also merge explicit unit-level relay registrations from the new template section
+    for rr in preview_data.get("relay_registrations", []):
+        un = rr["unit_name"]
+        if un not in units_by_name:
+            u = Unit(
+                meet_id=meet.id,
+                name=un,
+                short_name=rr.get("unit_short_name") or un,
+                sort_order=len(units_by_name) + 1,
+            )
+            db.add(u)
+            db.flush()
+            units_by_name[un] = u
+        unit = units_by_name[un]
+        is_exh = bool(rr.get("is_exhibition", False))
+        grp = get_or_create_group(rr.get("group_name", "阳光组"), is_exh)
+        ev = get_or_create_event(rr["gender"], rr["event_name"])
+        rkey = (ev.id, unit.id, grp.id, is_exh)
+        relay_team_counts[rkey] = max(relay_team_counts.get(rkey, 0), max(1, int(rr.get("team_count", 1))))
+        if rr.get("seed_time_str"):
+            relay_seed_map[rkey] = str(rr["seed_time_str"]).strip()
+
+    units_by_id = {u.id: u for u in units_by_name.values()}
+    labels = ["A队", "B队", "C队", "D队"]
+    for (ev_id, unit_id, grp_id, is_exh), team_cnt in relay_team_counts.items():
         u = units_by_id[unit_id]
         # Remove existing relay entry for this unit+event+is_exh if re-importing
         db.query(Entry).filter(
@@ -805,36 +1062,20 @@ def commit_import_preview(
             Entry.is_exhibition == is_exh,
         ).delete()
 
-        if auto_split_relay_teams and len(members) > 4:
-            # Split into teams of 4 (A队, B队, ...)
-            chunks = [members[i : i + 4] for i in range(0, len(members), 4)]
-            labels = ["A队", "B队", "C队", "D队"]
-            for ci, chunk in enumerate(chunks):
+        seed_s = relay_seed_map.get((ev_id, unit_id, grp_id, is_exh), "")
+        seed_ms = None
+        if seed_s:
+            try:
+                seed_ms = parse_time_to_ms(seed_s)
+            except ValueError:
+                seed_ms = None
+
+        for ci in range(team_cnt):
+            if team_cnt > 1:
                 suffix = labels[ci] if ci < len(labels) else f"{ci+1}队"
                 label = f"{u.name}{suffix}"
-                mem_json = json.dumps(
-                    [{"athlete_id": m.id, "name": m.name, "student_id": m.student_id, "leg": idx + 1} for idx, m in enumerate(chunk)],
-                    ensure_ascii=False,
-                )
-                db.add(Entry(
-                    meet_id=meet.id,
-                    event_id=ev_id,
-                    unit_id=unit_id,
-                    group_id=grp_id,
-                    athlete_id=None,
-                    is_relay_team=True,
-                    relay_team_label=label,
-                    relay_members_json=mem_json,
-                    is_exhibition=is_exh,
-                    remark="测试" if is_exh else "",
-                ))
-                created_entries += 1
-        else:
-            label = f"{u.name}"
-            mem_json = json.dumps(
-                [{"athlete_id": m.id, "name": m.name, "student_id": m.student_id, "leg": idx + 1} for idx, m in enumerate(members)],
-                ensure_ascii=False,
-            )
+            else:
+                label = f"{u.name}"
             db.add(Entry(
                 meet_id=meet.id,
                 event_id=ev_id,
@@ -843,7 +1084,9 @@ def commit_import_preview(
                 athlete_id=None,
                 is_relay_team=True,
                 relay_team_label=label,
-                relay_members_json=mem_json,
+                relay_members_json="[]",
+                seed_time_ms=seed_ms,
+                seed_time_str=seed_s,
                 is_exhibition=is_exh,
                 remark="测试" if is_exh else "",
             ))

@@ -104,20 +104,176 @@ def format_ms_to_time(ms: Optional[int], always_minutes: bool = False) -> str:
     return f"{sec}.{cs:02d}"
 
 
+def parse_rt_to_ms(raw: Optional[str]) -> Optional[int]:
+    """
+    Parse reaction time (R.T.) into integer milliseconds.
+    Supports: '0.68', '.68', '68' (2-digit centisecond shorthand), '1.05', '-0.03'.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.replace("。", ".").replace("，", ".").replace(",", ".").replace(" ", "")
+    sign = 1
+    if s.startswith("-"):
+        sign = -1
+        s = s[1:]
+    elif s.startswith("+"):
+        s = s[1:]
+    if not s:
+        raise ValueError(f"出发反应时格式无效: '{raw}'")
+    if re.fullmatch(r"\d{2}", s):
+        ms = sign * int(s) * 10
+    else:
+        if s.startswith("."):
+            s = "0" + s
+        m = re.fullmatch(r"(\d+)(?:\.(\d+))?", s)
+        if not m:
+            raise ValueError(f"出发反应时格式无效: '{raw}'（请输入如 0.68 或简输 68）")
+        sec = int(m.group(1))
+        frac = m.group(2) or "0"
+        if len(frac) == 1:
+            ms_frac = int(frac) * 100
+        elif len(frac) == 2:
+            ms_frac = int(frac) * 10
+        else:
+            ms_frac = int(round(float("0." + frac) * 1000))
+        ms = sign * (sec * 1000 + ms_frac)
+    if ms < -1000 or ms > 9990:
+        raise ValueError(f"出发反应时超出合理范围 (-1.00 ~ 9.99): '{raw}'")
+    return ms
+
+
+def format_ms_to_rt(ms: Optional[int]) -> str:
+    if ms is None:
+        return ""
+    sign = "-" if ms < 0 else ""
+    total_cs = int(round(abs(ms) / 10.0))
+    sec = total_cs // 100
+    cs = total_cs % 100
+    return f"{sign}{sec}.{cs:02d}"
+
+
+def get_event_split_distances(pool_length: int, distance: int, long_step: int = 50) -> List[int]:
+    """
+    Determine split checkpoints for an event based on pool length (50m or 25m) and distance.
+    - Single-length events (distance <= pool) return [] (no splits needed).
+    - Events >= 400m allow configurable step (50m or 100m, or 25m if explicitly selected).
+    - Other multi-length events step by pool_length (e.g. 50m pool: 100m->[50,100], 200m->[50,100,150,200];
+      25m pool: 50m->[25,50], 100m->[25,50,75,100]).
+    """
+    pool = 25 if pool_length == 25 else 50
+    dist = int(distance or 0)
+    if dist <= pool:
+        return []
+    if dist >= 400:
+        step = long_step if long_step in (25, 50, 100) else pool
+        if pool == 50 and step == 25:
+            step = 50
+    else:
+        step = pool
+    pts = list(range(step, dist + 1, step))
+    if not pts or pts[-1] != dist:
+        pts.append(dist)
+    return pts
+
+
+def compute_splits_from_raw(raw_splits: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """
+    Validate cumulative split times and compute per-segment lap times.
+    Input items: {distance: int, cum_str: str}
+    """
+    if not raw_splits:
+        return []
+    ordered = sorted(
+        [s for s in raw_splits if isinstance(s, dict) and s.get("distance")],
+        key=lambda x: int(x["distance"]),
+    )
+    out: List[Dict[str, Any]] = []
+    prev_cum_ms: Optional[int] = None
+    prev_had_val = True  # First checkpoint lap == cum
+    for idx, sp in enumerate(ordered):
+        dist = int(sp["distance"])
+        raw_str = str(sp.get("cum_str") or "").strip()
+        if not raw_str:
+            prev_had_val = False
+            continue
+        cum_ms = parse_time_to_ms(raw_str)
+        if cum_ms is None:
+            prev_had_val = False
+            continue
+        if prev_cum_ms is not None and cum_ms < prev_cum_ms:
+            raise ValueError(f"{dist}M 分段时刻 ({format_ms_to_time(cum_ms)}) 不能早于前一段 ({format_ms_to_time(prev_cum_ms)})")
+        if idx == 0:
+            lap_ms: Optional[int] = cum_ms
+        elif prev_had_val and prev_cum_ms is not None:
+            lap_ms = cum_ms - prev_cum_ms
+        else:
+            lap_ms = None
+        out.append({
+            "distance": dist,
+            "cum_ms": cum_ms,
+            "cum_str": format_ms_to_time(cum_ms),
+            "lap_ms": lap_ms,
+            "lap_str": format_ms_to_time(lap_ms) if lap_ms is not None else "",
+        })
+        prev_cum_ms = cum_ms
+        prev_had_val = True
+    return out
+
+
+def extract_short_session_label(session_label: Optional[str]) -> str:
+    """Strip date/period/start_time from session label -> e.g. '第1场'."""
+    s = (session_label or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(第\d+场|第[一二三四五六七八九十百]+场)", s)
+    if m:
+        return m.group(1)
+    return re.split(r"[（(]", s)[0].strip()
+
+
+def resolve_event_session_date(ev: Event, meet: Meet, cfg: Dict[str, Any]) -> str:
+    """Resolve the competition date (YYYY-MM-DD) for an event's session."""
+    sess_lbl = (ev.session_label or meet.session_label or "").strip()
+    short_lbl = extract_short_session_label(sess_lbl)
+    for s in cfg.get("sessions") or []:
+        if not isinstance(s, dict):
+            continue
+        if s.get("label") == sess_lbl or (short_lbl and extract_short_session_label(s.get("label")) == short_lbl):
+            if s.get("date"):
+                return str(s["date"]).strip()
+    if ev.session_date:
+        return ev.session_date.strip()
+    m_date = re.search(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", sess_lbl)
+    if m_date:
+        return f"{m_date.group(1)}-{int(m_date.group(2)):02d}-{int(m_date.group(3)):02d}"
+    return (meet.start_date or meet.date_display or "").strip()
+
+
+def compute_multi_watches_ms(watches: List[Optional[int]]) -> Optional[int]:
+    """
+    Generalized FINA/Chinese hand-timing median rule for N watches (1..8+):
+      - Odd valid count (1, 3, 5...): middle value.
+      - Even valid count (2, 4, 6...): average of the two middle values,
+        rounding 0.005s up to the slower 0.01s (standard FINA half-up on centiseconds).
+    """
+    valid = sorted([w for w in watches if w is not None])
+    n = len(valid)
+    if n == 0:
+        return None
+    if n % 2 == 1:
+        return valid[n // 2]
+    avg = (valid[n // 2 - 1] + valid[n // 2]) / 2.0
+    return int((avg + 5.0) // 10.0) * 10
+
+
 def compute_hand_watches_ms(
     w1: Optional[int], w2: Optional[int], w3: Optional[int]
 ) -> Optional[int]:
     """FINA/Chinese hand-timing rule: 3 watches -> median; 2 watches -> average rounded to 0.01s; 1 -> value."""
-    valid = sorted([w for w in (w1, w2, w3) if w is not None])
-    if not valid:
-        return None
-    if len(valid) == 1:
-        return valid[0]
-    if len(valid) == 2:
-        avg = (valid[0] + valid[1]) / 2.0
-        # FINA hand-timing rule: 0.005s rounds up to the slower 0.01s (standard half-up on centiseconds)
-        return int((avg + 5.0) // 10.0) * 10
-    return valid[1]
+    return compute_multi_watches_ms([w1, w2, w3])
 
 
 def compute_effective_admission(cfg: Dict[str, Any], official_entries_count: int) -> int:
@@ -514,6 +670,7 @@ def compute_medal_table(db: Session, meet: Meet) -> List[Dict[str, Any]]:
 
 def _build_ranked_dict_for_event(
     ev: Event,
+    meet: Meet,
     cfg: Dict[str, Any],
     ev_lanes: List[LaneAssignment],
     entries: Dict[int, Entry],
@@ -527,6 +684,24 @@ def _build_ranked_dict_for_event(
         if la.entry_id in entries and not entries[la.entry_id].is_exhibition
     )
     eff_adm = compute_effective_admission(cfg, off_count)
+
+    # First place official time for '落后' (behind) calculation
+    first_place_ms: Optional[int] = None
+    for la in ev_lanes:
+        ent = entries.get(la.entry_id)
+        if ent and not ent.is_exhibition and la.status == "OK" and la.result_time_ms is not None:
+            if first_place_ms is None or la.result_time_ms < first_place_ms:
+                first_place_ms = la.result_time_ms
+
+    enable_rt = bool(cfg.get("enable_rt", False))
+    enable_splits = bool(cfg.get("enable_splits", False))
+    show_behind = bool(cfg.get("show_behind", True))
+    long_step = int(cfg.get("split_interval_400plus", 50))
+    split_distances = (
+        get_event_split_distances(meet.pool_length or 50, ev.distance or 50, long_step=long_step)
+        if enable_splits
+        else []
+    )
 
     items = []
     for la in ev_lanes:
@@ -542,6 +717,12 @@ def _build_ranked_dict_for_event(
                 relay_members = json.loads(entry.relay_members_json or "[]")
             except Exception:
                 relay_members = []
+        splits_list = []
+        try:
+            splits_list = json.loads(la.splits_json or "[]")
+        except Exception:
+            splits_list = []
+
         display_name = (
             entry.relay_team_label
             if entry.is_relay_team
@@ -552,6 +733,16 @@ def _build_ranked_dict_for_event(
             and la.overall_rank is not None
             and la.overall_rank <= eff_adm
         )
+        behind_ms: Optional[int] = None
+        if (
+            not entry.is_exhibition
+            and la.status == "OK"
+            and la.result_time_ms is not None
+            and first_place_ms is not None
+            and la.result_time_ms > first_place_ms
+        ):
+            behind_ms = la.result_time_ms - first_place_ms
+
         items.append({
             "lane_id": la.id,
             "entry_id": entry.id,
@@ -570,6 +761,11 @@ def _build_ranked_dict_for_event(
             "status": la.status,
             "result_time_ms": la.result_time_ms,
             "result_time_str": la.result_time_str or "",
+            "reaction_time_ms": la.reaction_time_ms,
+            "reaction_time_str": la.reaction_time_str or "",
+            "splits": splits_list,
+            "behind_ms": behind_ms,
+            "behind_str": format_ms_to_time(behind_ms) if behind_ms is not None else "",
             "heat_rank": la.heat_rank,
             "overall_rank": la.overall_rank,
             "admitted": admitted,
@@ -593,16 +789,28 @@ def _build_ranked_dict_for_event(
 
     items.sort(key=sort_key)
 
+    sess_raw = ev.session_label or meet.session_label or ""
     return {
         "event_id": ev.id,
         "event_no": ev.event_no,
         "name": ev.name,
         "gender": ev.gender,
         "full_name": format_event_full_name(ev.gender, ev.name),
+        "distance": ev.distance,
         "round_type": ev.round_type,
         "is_relay": ev.is_relay,
         "status": ev.status,
-        "session_label": ev.session_label or "",
+        "session_label": sess_raw,
+        "session_short": extract_short_session_label(sess_raw),
+        "session_date": resolve_event_session_date(ev, meet, cfg),
+        "venue": meet.venue or "",
+        "pool_length": meet.pool_length or 50,
+        "enable_rt": enable_rt,
+        "enable_splits": enable_splits,
+        "show_behind": show_behind,
+        "split_distances": split_distances,
+        "has_points": any(it["points"] > 0 for it in items),
+        "has_remarks": any(bool(it["remark"]) for it in items),
         "effective_admission": eff_adm,
         "items": items,
     }
@@ -634,7 +842,7 @@ def get_all_events_ranked_results(
         lanes_by_ev[la.event_id].append(la)
 
     return [
-        _build_ranked_dict_for_event(ev, cfg, lanes_by_ev.get(ev.id, []), entries, units, athletes, heats)
+        _build_ranked_dict_for_event(ev, meet, cfg, lanes_by_ev.get(ev.id, []), entries, units, athletes, heats)
         for ev in events
     ]
 

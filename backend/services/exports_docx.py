@@ -173,6 +173,180 @@ def _set_table_borders(table, color=BW_BORDER_COLOR, sz=BW_BORDER_SZ, repeat_hea
                     p.paragraph_format.keep_with_next = True
 
 
+def _set_fina_table_borders(table, repeat_header=True):
+    """FINA / Singolym clean three-line table borders (top/header-bottom/bottom rules, no vertical clutter)."""
+    tblPr = table._tbl.tblPr
+    borders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        f'<w:top w:val="single" w:sz="10" w:space="0" w:color="000000"/>'
+        f'<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'<w:bottom w:val="single" w:sz="10" w:space="0" w:color="000000"/>'
+        f'<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'<w:insideH w:val="single" w:sz="2" w:space="0" w:color="E0E0E0"/>'
+        f'<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'</w:tblBorders>'
+    )
+    tblPr.append(borders)
+    for ri, row in enumerate(table.rows):
+        trPr = row._tr.get_or_add_trPr()
+        if trPr.find(qn("w:cantSplit")) is None:
+            trPr.append(OxmlElement("w:cantSplit"))
+        if ri == 0:
+            if repeat_header and len(table.rows) > 1 and trPr.find(qn("w:tblHeader")) is None:
+                trPr.append(OxmlElement("w:tblHeader"))
+            for cell in row.cells:
+                tcPr = cell._tc.get_or_add_tcPr()
+                tcBorders = parse_xml(
+                    f'<w:tcBorders {nsdecls("w")}>'
+                    f'<w:bottom w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
+                    f'</w:tcBorders>'
+                )
+                tcPr.append(tcBorders)
+                for p in cell.paragraphs:
+                    p.paragraph_format.keep_with_next = True
+
+
+def _set_borderless_table(table):
+    tblPr = table._tbl.tblPr
+    borders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        f'<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'<w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+        f'</w:tblBorders>'
+    )
+    tblPr.append(borders)
+
+
+def _add_reference_event_result_block(
+    doc: docx.Document,
+    meet: Meet,
+    data: Dict[str, Any],
+    use_short: bool = False,
+    compact: bool = False,
+):
+    """
+    Render one event's metadata header & FINA-style three-line results table matching the reference image:
+      - Row 1 header: Left '第X场，第Y项' (no date/start_time!), Right 'YYYY-MM-DD'
+      - Row 2 header: Left '项目全称', Center '赛次', Right '场馆'
+      - Columns: 名次 | 组/道 | 单位 | 运动员 | [R.T.] | [50M..] | 成绩 | [落后] | [得分] | [备注] (NO 组排名!)
+    """
+    pool_tag = "（25米短池）" if meet.pool_length == 25 else ""
+    sess_short = data.get("session_short") or ""
+    left_top = "，".join(x for x in (sess_short, f"第{data['event_no']}项") if x)
+    right_top = data.get("session_date") or ""
+    right_bot = f"{data.get('venue') or meet.venue or ''}{pool_tag}"
+
+    hdr_tbl = doc.add_table(rows=2, cols=3)
+    hdr_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_borderless_table(hdr_tbl)
+    hdr_sz = 9.0 if compact else 9.5
+    _fill_cell(hdr_tbl.rows[0].cells[0], left_top, size_pt=hdr_sz, bold=True, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _fill_cell(hdr_tbl.rows[0].cells[1], "", size_pt=hdr_sz, align=WD_ALIGN_PARAGRAPH.CENTER)
+    _fill_cell(hdr_tbl.rows[0].cells[2], right_top, size_pt=hdr_sz, align=WD_ALIGN_PARAGRAPH.RIGHT)
+    _fill_cell(hdr_tbl.rows[1].cells[0], data.get("full_name", ""), size_pt=hdr_sz, bold=True, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _fill_cell(hdr_tbl.rows[1].cells[1], data.get("round_type", ""), size_pt=hdr_sz, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
+    _fill_cell(hdr_tbl.rows[1].cells[2], right_bot, size_pt=hdr_sz, align=WD_ALIGN_PARAGRAPH.RIGHT)
+    for row in hdr_tbl.rows:
+        for cell in row.cells:
+            _set_cell_margins(cell, top=20, bottom=20, left=20, right=20)
+            for p in cell.paragraphs:
+                p.paragraph_format.keep_with_next = True
+
+    show_rt = bool(data.get("enable_rt"))
+    split_dists: List[int] = data.get("split_distances") or [] if data.get("enable_splits") else []
+    show_splits = len(split_dists) > 0
+    show_behind = bool(data.get("show_behind"))
+    show_points = bool(data.get("has_points"))
+    show_remarks = bool(data.get("has_remarks"))
+
+    headers = ["名次", "组/道", "单位", "运动员"]
+    if show_rt:
+        headers.append("R.T.")
+    if show_splits:
+        headers.extend([f"{d}M" for d in split_dists])
+    headers.append("成绩")
+    if show_behind:
+        headers.append("落后")
+    if show_points:
+        headers.append("得分")
+    if show_remarks:
+        headers.append("备注")
+
+    items = data.get("items", [])
+    tbl = doc.add_table(rows=len(items) + 1, cols=len(headers))
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_fina_table_borders(tbl)
+
+    base_sz = 8.0 if (compact or len(split_dists) >= 4) else 9.0
+    for ci, h in enumerate(headers):
+        align = WD_ALIGN_PARAGRAPH.LEFT if h in ("单位", "运动员", "备注") else WD_ALIGN_PARAGRAPH.CENTER
+        _fill_cell(tbl.rows[0].cells[ci], h, size_pt=base_sz, bold=True, align=align)
+        _set_cell_margins(tbl.rows[0].cells[ci], top=45, bottom=45, left=45, right=45)
+
+    for ri, it in enumerate(items, 1):
+        row = tbl.rows[ri].cells
+        col = 0
+        rk_txt = f"{it['overall_rank']}(并)" if (it.get("overall_rank") and it.get("is_tied")) else (str(it["overall_rank"]) if it.get("overall_rank") else "")
+        hl = f"{it['heat_no']}/{it['lane_no']}" if it.get("heat_no") else ""
+        if it.get("is_relay_team"):
+            unit_txt = it.get("name") or it.get("unit_name") or ""
+            ath_txt = "、".join(m.get("name", "") for m in (it.get("relay_members") or []) if m.get("name"))
+        else:
+            unit_txt = (it.get("unit_short_name") or it.get("unit_name") or "") if use_short else (it.get("unit_name") or "")
+            ath_txt = it.get("name") or ""
+
+        _fill_cell(row[col], rk_txt, size_pt=base_sz, bold=bool(it.get("overall_rank") and it["overall_rank"] <= 3))
+        col += 1
+        _fill_cell(row[col], hl, size_pt=base_sz)
+        col += 1
+        _fill_cell(row[col], unit_txt, size_pt=base_sz, align=WD_ALIGN_PARAGRAPH.LEFT)
+        col += 1
+        _fill_cell(row[col], ath_txt, size_pt=base_sz, bold=True, align=WD_ALIGN_PARAGRAPH.LEFT)
+        col += 1
+
+        if show_rt:
+            _fill_cell(row[col], it.get("reaction_time_str") or "", size_pt=base_sz)
+            col += 1
+
+        if show_splits:
+            sp_map = {int(s["distance"]): s for s in (it.get("splits") or []) if s.get("distance")}
+            for d in split_dists:
+                sp = sp_map.get(d)
+                cell = row[col]
+                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+                _set_cell_margins(cell, top=35, bottom=35, left=35, right=35)
+                p = cell.paragraphs[0]
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p.paragraph_format.space_before = Pt(0.5)
+                p.paragraph_format.space_after = Pt(0.5)
+                if sp:
+                    r1 = p.add_run(sp.get("cum_str") or "")
+                    _set_run_font(r1, font_name="宋体", size_pt=base_sz, color_rgb=BW_BLACK)
+                    if sp.get("lap_str"):
+                        p.add_run().add_break()
+                        r2 = p.add_run(f"({sp['lap_str']})")
+                        _set_run_font(r2, font_name="宋体", size_pt=max(7.0, base_sz - 0.8), color_rgb=BW_MUTED)
+                col += 1
+
+        _fill_cell(row[col], it.get("result_time_str") or "", size_pt=base_sz, bold=True)
+        col += 1
+
+        if show_behind:
+            _fill_cell(row[col], it.get("behind_str") or "", size_pt=base_sz)
+            col += 1
+        if show_points:
+            pts_s = f"{it['points']:g}" if it.get("points") else ""
+            _fill_cell(row[col], pts_s, size_pt=base_sz)
+            col += 1
+        if show_remarks:
+            _fill_cell(row[col], it.get("remark") or "", size_pt=base_sz, align=WD_ALIGN_PARAGRAPH.LEFT)
+            col += 1
+
+
 def _shade_cell(cell, fill_hex=BW_HDR_FILL):
     shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>')
     cell._tc.get_or_add_tcPr().append(shading)
@@ -418,19 +592,14 @@ def export_program_docx(db: Session, meet: Meet) -> bytes:
     entry_map = {e.id: e for e in entries}
 
     ath_events: Dict[int, List[str]] = defaultdict(list)
+    unit_relay_counts: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for ent in entries:
         ev = event_map.get(ent.event_id)
         if not ev:
             continue
         if ent.is_relay_team:
-            try:
-                members = json.loads(ent.relay_members_json or "[]")
-            except Exception:
-                members = []
-            for m in members:
-                aid = m.get("athlete_id")
-                if aid and ev.name not in ath_events[aid]:
-                    ath_events[aid].append(ev.name)
+            r_lbl = format_event_full_name(ev.gender, ev.name) + ("(测试)" if ent.is_exhibition else "")
+            unit_relay_counts[ent.unit_id][r_lbl] += 1
         elif ent.athlete_id:
             if ev.name not in ath_events[ent.athlete_id]:
                 ath_events[ent.athlete_id].append(ev.name)
@@ -494,6 +663,12 @@ def export_program_docx(db: Session, meet: Meet) -> bytes:
             meta_parts.append(f"工作人员：{u.staff}")
         if meta_parts:
             _add_p(doc, "    ".join(meta_parts), size_pt=9.5, space_after=3, keep_with_next=True)
+        u_relays = [
+            f"{lbl}×{cnt}队" if cnt > 1 else lbl
+            for lbl, cnt in unit_relay_counts.get(u.id, {}).items()
+        ]
+        if u_relays:
+            _add_p(doc, f"接力报名：{'、'.join(u_relays)}", size_pt=9.5, bold=False, space_after=3, keep_with_next=True)
 
         men = [a for a in ulist if a.gender == "男"]
         women = [a for a in ulist if a.gender == "女"]
@@ -623,12 +798,10 @@ def export_program_docx(db: Session, meet: Meet) -> bytes:
                         short_ev = f"{sub_ev.gender}{sub_ev.name}" if sub_ev.gender in ("男", "女") else sub_ev.name
                         ev_tag = f"\n[{short_ev}]"
                 if ent.is_relay_team:
-                    members = json.loads(ent.relay_members_json or "[]")
-                    m_names = " ".join(m.get("name", "") for m in members[:4])
                     line1 = ent.relay_team_label or u_str
                     if ent.is_exhibition:
                         line1 += "(测试)"
-                    cell_text = (f"{line1}\n{m_names}" if m_names else line1) + ev_tag
+                    cell_text = line1 + ev_tag
                 else:
                     ath = athlete_map.get(ent.athlete_id)
                     nm = ath.name if ath else ""
@@ -700,7 +873,7 @@ def export_call_sheet_docx(db: Session, meet: Meet) -> bytes:
                 if ent.is_relay_team:
                     mems = json.loads(ent.relay_members_json or "[]")
                     nm = ent.relay_team_label or (u.name if u else "")
-                    sub = "、".join(m.get("name", "") for m in mems)
+                    sub = "、".join(m.get("name", "") for m in mems) if mems else "1棒____ 2棒____ 3棒____ 4棒____"
                 else:
                     ath = athletes.get(ent.athlete_id)
                     nm = ath.name if ath else ""
@@ -828,9 +1001,12 @@ def export_timing_sheet_docx(db: Session, meet: Meet, event_id: Optional[int] = 
 
 
 def export_bulletin_docx(db: Session, meet: Meet, event_id: Optional[int] = None) -> bytes:
-    """Generate monochrome B&W A4 《单项成绩公告单.docx》 ready for instant wall posting."""
+    """Generate monochrome B&W A4 《汇总成绩公告.docx》 matching the FINA/Singolym reference layout."""
+    cfg = parse_meet_config(meet.config_json)
+    use_short = bool(cfg.get("use_short_unit_name_in_heats", False))
+
     doc = docx.Document()
-    _configure_a4_margins(doc.sections[0], top=1.6, bottom=1.6, left=1.6, right=1.6)
+    _configure_a4_margins(doc.sections[0], top=1.5, bottom=1.5, left=1.5, right=1.5)
     _configure_section_footer(doc.sections[0], show_page_num=False)
 
     if event_id is not None:
@@ -847,35 +1023,30 @@ def export_bulletin_docx(db: Session, meet: Meet, event_id: Optional[int] = None
             doc.add_page_break()
         first = False
 
-        pool_tag = "（25米短池）" if meet.pool_length == 25 else ""
-        sess_tag = f"{data['session_label']}  " if data.get("session_label") else ""
-        _add_p(doc, meet.name, size_pt=14, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2, font_name="黑体", keep_with_next=True)
-        _add_p(doc, "单 项 成 绩 公 告 单", size_pt=18, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
+        _add_p(doc, meet.name, size_pt=13, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=2, font_name="黑体", keep_with_next=True)
+        _add_p(doc, "汇 总 成 绩 公 告", size_pt=16, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
                space_after=8, font_name="黑体", keep_with_next=True)
-        _add_p(doc, f"{sess_tag}第 {data['event_no']} 项：{data['full_name']}（{data['round_type']}）{pool_tag}",
-               size_pt=11.5, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10, keep_with_next=True)
 
-        tbl = doc.add_table(rows=len(items) + 1, cols=7)
-        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_borders(tbl)
-        for ci, h in enumerate(["名次", "姓名", "代表队", "组/道", "成绩", "得分", "备注"]):
-            _fill_cell(tbl.rows[0].cells[ci], h, size_pt=10, bold=True, fill_hex=BW_HDR_FILL)
-        for ri, it in enumerate(items, 1):
-            rank_s = str(it["overall_rank"]) if it["overall_rank"] else ""
-            if it["is_tied"] and rank_s:
-                rank_s += "(并列)"
-            pts_s = f"{it['points']:g}" if it["points"] else ""
-            hl = f"{it['heat_no']}组{it['lane_no']}道" if it["heat_no"] else ""
-            _fill_cell(tbl.rows[ri].cells[0], rank_s, size_pt=10, bold=bool(it["overall_rank"] and it["overall_rank"] <= 3))
-            _fill_cell(tbl.rows[ri].cells[1], it["name"], size_pt=10, bold=True)
-            _fill_cell(tbl.rows[ri].cells[2], it["unit_name"], size_pt=9.5)
-            _fill_cell(tbl.rows[ri].cells[3], hl, size_pt=9.0)
-            _fill_cell(tbl.rows[ri].cells[4], it["result_time_str"], size_pt=10, bold=True)
-            _fill_cell(tbl.rows[ri].cells[5], pts_s, size_pt=9.5)
-            _fill_cell(tbl.rows[ri].cells[6], it["remark"], size_pt=9.0)
+        _add_reference_event_result_block(doc, meet, data, use_short=use_short, compact=False)
 
-        _add_p(doc, "总裁判长审核签字：____________________      公告时间：________________",
-               size_pt=10, align=WD_ALIGN_PARAGRAPH.RIGHT, space_before=18)
+        # Reference-style bordered notes box
+        _add_p(doc, "", space_before=6, space_after=2)
+        notes_tbl = doc.add_table(rows=1, cols=1)
+        notes_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        _set_table_borders(notes_tbl, color="000000", sz="4", repeat_header=False)
+        legend_parts = []
+        if data.get("enable_rt"):
+            legend_parts.append("R.T.-出发时间")
+        legend_parts.extend(["DNS-弃权", "DSQ-犯规"])
+        _fill_cell(
+            notes_tbl.rows[0].cells[0],
+            f"注释：\n{'    '.join(legend_parts)}",
+            size_pt=8.5,
+            align=WD_ALIGN_PARAGRAPH.LEFT,
+        )
+
+        _add_p(doc, "记录员：________________    总裁判长审核签字：________________    公告时间：____________",
+               size_pt=9.0, align=WD_ALIGN_PARAGRAPH.RIGHT, space_before=12)
 
     return _save_doc_bytes(doc)
 
@@ -940,7 +1111,9 @@ def export_results_book_docx(db: Session, meet: Meet) -> bytes:
         _fill_cell(row[5], m["total"], size_pt=9.5, bold=True)
     doc.add_page_break()
 
-    # 3. 比赛项目(名次)成绩表
+    # 3. 比赛项目(名次)成绩表 (Reference-aligned, NO 组排名 column)
+    cfg = parse_meet_config(meet.config_json)
+    use_short = bool(cfg.get("use_short_unit_name_in_heats", False))
     _add_p(doc, "比赛项目(名次)成绩表", size_pt=16, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=8, font_name="黑体", keep_with_next=True)
     events = (
         db.query(Event)
@@ -950,29 +1123,17 @@ def export_results_book_docx(db: Session, meet: Meet) -> bytes:
     )
     res_by_eid = {r["event_id"]: r for r in get_all_events_ranked_results(db, meet, include_cancelled=False)}
     all_ev_results = []
+    first_ev_res = True
     for ev in events:
         res = res_by_eid.get(ev.id, {})
         all_ev_results.append((ev, res))
         items = res.get("items", [])
         if not items:
             continue
-        _add_p(doc, f"{ev.event_no}、{res['full_name']}   {ev.round_type}", size_pt=11, bold=True,
-               space_before=8, space_after=3, font_name="黑体", keep_with_next=True)
-        etbl = doc.add_table(rows=len(items) + 1, cols=7)
-        etbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_borders(etbl)
-        for ci, h in enumerate(["名次", "姓名", "代表队", "组名次", "成绩", "得分", "备注"]):
-            _fill_cell(etbl.rows[0].cells[ci], h, size_pt=9.0, bold=True, fill_hex=BW_HDR_FILL)
-        for ri, it in enumerate(items, 1):
-            row = etbl.rows[ri].cells
-            rk_txt = f"{it['overall_rank']}(并)" if (it["overall_rank"] and it.get("is_tied")) else (it["overall_rank"] or "")
-            _fill_cell(row[0], rk_txt, size_pt=9.0, bold=bool(it["overall_rank"] and it["overall_rank"] <= 3))
-            _fill_cell(row[1], it["name"], size_pt=9.0, bold=True)
-            _fill_cell(row[2], it["unit_name"], size_pt=8.5)
-            _fill_cell(row[3], it["heat_rank"] or "", size_pt=8.5)
-            _fill_cell(row[4], it["result_time_str"], size_pt=9.0)
-            _fill_cell(row[5], f"{it['points']:g}" if it["points"] else "", size_pt=8.5)
-            _fill_cell(row[6], it["remark"], size_pt=8.5)
+        if not first_ev_res:
+            _add_p(doc, "", space_before=4, space_after=4)
+        first_ev_res = False
+        _add_reference_event_result_block(doc, meet, res, use_short=use_short, compact=True)
 
     # 4. 比赛项目(名次)统计表 (Landscape section for Top-8 matrix — bucketed by actual rank 1..8!)
     sec_land = doc.add_section(WD_SECTION.NEW_PAGE)

@@ -252,6 +252,12 @@ export const PaginatedProgram: React.FC<Props> = ({
                       .join('　　')}
                   </div>
                 )}
+                {ci === 0 && u.relay_events?.length > 0 && (
+                  <div className="text-[9pt] text-black pb-1" style={{ fontFamily: '"SimSun", serif' }}>
+                    <span className="font-bold">接力报名：</span>
+                    {u.relay_events.join('、')}
+                  </div>
+                )}
                 <table className="bw-table text-[9pt]" style={{ fontFamily: '"SimSun", serif' }}>
                   <thead>
                     <tr>
@@ -430,13 +436,11 @@ export const PaginatedProgram: React.FC<Props> = ({
                                           {o.name}
                                           {o.is_exhibition ? '(测试)' : ''}
                                         </div>
-                                        <div className="text-[7.5pt] text-neutral-700 leading-tight mt-0.5">
-                                          {o.is_relay_team
-                                            ? o.relay_members.map((m: any) => m.name).join(' ')
-                                            : useShortUnit
-                                            ? o.unit_short_name
-                                            : o.unit_name}
-                                        </div>
+                                        {!o.is_relay_team && (
+                                          <div className="text-[7.5pt] text-neutral-700 leading-tight mt-0.5">
+                                            {useShortUnit ? o.unit_short_name : o.unit_name}
+                                          </div>
+                                        )}
                                         {h.is_combined && o.event_short && (
                                           <div className="text-[7pt] text-neutral-600 leading-tight">
                                             [{o.event_short}]

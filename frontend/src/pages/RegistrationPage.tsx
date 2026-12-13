@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Edit3,
+  FilePlus2,
   FileSpreadsheet,
   FolderOpen,
   Hash,
@@ -12,10 +13,14 @@ import {
   Search,
   Split,
   Trash2,
+  Undo2,
   Upload,
+  Users,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import { HelpTip } from '../components/HelpTip';
+import { RelayLineupModal } from '../components/RelayLineupModal';
 import { AthleteItem, EntryItem, EventItem, Meet, UnitItem } from '../types';
 import { clearDraft, loadDraft, saveDraft } from '../utils/drafts';
 
@@ -48,8 +53,18 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
 
   const [editAth, setEditAth] = useState<any>(null);
   const [newUnitName, setNewUnitName] = useState('');
+  const [relayModal, setRelayModal] = useState<{
+    id?: number;
+    event_id: number;
+    unit_id: number;
+    relay_team_label: string;
+    seed_time_str: string;
+    is_exhibition: boolean;
+  } | null>(null);
+  const [lineupTarget, setLineupTarget] = useState<EntryItem | null>(null);
 
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const appendFileInputRef = useRef<HTMLInputElement>(null);
   const unitInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const loadAll = async () => {
@@ -97,7 +112,7 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
     }
   };
 
-  const handleUploadFiles = async (fileList: FileList | null) => {
+  const handleUploadFiles = async (fileList: FileList | null, appendToExisting = false) => {
     if (!fileList || fileList.length === 0) return;
     const valid = Array.from(fileList)
       .filter((f) => {
@@ -114,14 +129,41 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
     }
     setBusy(true);
     try {
-      const res = await api.previewUpload(meet.id, valid);
+      const res = await api.previewUpload(meet.id, valid, appendToExisting && preview ? preview : undefined);
       setPreviewAndSave(res);
-      onToast(`解析完成：读取 ${res.stats.file_count} 份文件，共 ${res.stats.total_athletes} 名运动员`);
+      onToast(
+        appendToExisting && preview
+          ? `已追加 ${valid.length} 份文件，当前共 ${res.stats.file_count} 份文件、${res.stats.total_athletes} 名运动员`
+          : `解析完成：读取 ${res.stats.file_count} 份文件，共 ${res.stats.total_athletes} 名运动员`
+      );
     } catch (e: any) {
       onToast(e.message, 'err');
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleRemovePreviewFile = async (fileName: string) => {
+    if (!preview) return;
+    setBusy(true);
+    try {
+      const res = await api.reauditImportPreview(meet.id, preview, [fileName]);
+      setPreviewAndSave(res.preview || null);
+      if (res.preview) {
+        onToast(`已移除文件「${fileName}」，剩余 ${res.preview.stats.file_count} 份文件`);
+      } else {
+        onToast(`已移除最后一个文件「${fileName}」，待导入列表已清空`);
+      }
+    } catch (e: any) {
+      onToast(e.message, 'err');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearPreview = () => {
+    setPreviewAndSave(null);
+    onToast('已撤销并清空待导入预审列表');
   };
 
   const handleCommit = async () => {
@@ -209,6 +251,56 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
 
   const relayEntries = entries.filter((e) => e.is_relay_team);
   const indEvents = events.filter((e) => !e.is_relay && e.status !== 'cancelled');
+  const relayEvents = events.filter((e) => e.is_relay && e.status !== 'cancelled');
+
+  const suggestRelayLabel = (unitId: number, eventId: number) => {
+    const unit = units.find((u) => u.id === unitId);
+    const base = unit?.name || '';
+    if (!base) return '';
+    const existing = relayEntries.filter((r) => r.unit_id === unitId && r.event_id === eventId);
+    if (existing.length === 0) return base;
+    const suffixes = ['A队', 'B队', 'C队', 'D队', 'E队', 'F队'];
+    const suf = suffixes[existing.length] || `${existing.length + 1}队`;
+    return `${base}${suf}`;
+  };
+
+  const saveRelayModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!relayModal) return;
+    if (!relayModal.event_id || !relayModal.unit_id) {
+      onToast('请选择接力项目和参赛单位', 'err');
+      return;
+    }
+    try {
+      if (relayModal.id) {
+        await api.updateEntry(meet.id, relayModal.id, {
+          event_id: relayModal.event_id,
+          unit_id: relayModal.unit_id,
+          relay_team_label: relayModal.relay_team_label.trim(),
+          seed_time_str: relayModal.seed_time_str.trim(),
+          is_exhibition: relayModal.is_exhibition,
+        });
+        onToast('接力队伍信息已更新');
+      } else {
+        await api.createEntry(meet.id, {
+          event_id: relayModal.event_id,
+          unit_id: relayModal.unit_id,
+          is_relay_team: true,
+          relay_team_label: relayModal.relay_team_label.trim(),
+          relay_members: [],
+          seed_time_str: relayModal.seed_time_str.trim(),
+          is_exhibition: relayModal.is_exhibition,
+          remark: relayModal.is_exhibition ? '测试' : '',
+        });
+        onToast('接力队伍已添加（棒次人选可在开赛前按需登记）');
+      }
+      setRelayModal(null);
+      await loadAll();
+      await onMeetUpdated();
+    } catch (err: any) {
+      onToast(err.message, 'err');
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -357,7 +449,7 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
                     {preview.stats.duplicates_removed_count} 条）
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-4">
+                <div className="flex flex-wrap items-center gap-3">
                   <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
                     <input
                       type="checkbox"
@@ -372,19 +464,94 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
                       checked={autoSplitRelays}
                       onChange={(e) => setAutoSplitRelays(e.target.checked)}
                     />
-                    <span>接力单单位超 4 人自动按每 4 人拆分为多队</span>
-                    <HelpTip text="开启后，若同一单位在某个接力项目报了超过 4 人（例如 8 人），导入时自动拆分为 A队、B队… 分别排道；不勾选则合并为 1 支队伍（含替补），导入后也可在「接力队伍」页随时手动拆分。" />
+                    <span>旧表接力超 4 人按每 4 人拆为多队</span>
+                    <HelpTip text="接力现统一按参赛单位组队，导入时不绑定具体棒次人选（开赛前再可选登记）。开启此项时，若旧版报名表中同一单位有超 4 人勾报同一接力，自动拆为 A队、B队… 分别排道。" />
                   </label>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => appendFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-semibold px-3 py-2 cursor-pointer disabled:opacity-50"
+                  >
+                    <FilePlus2 className="w-4 h-4" />
+                    追加文件
+                  </button>
+                  <input
+                    ref={appendFileInputRef}
+                    type="file"
+                    multiple
+                    accept=".xls,.xlsx"
+                    className="hidden"
+                    onChange={(e) => {
+                      handleUploadFiles(e.target.files, true);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleClearPreview}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold px-3.5 py-2 cursor-pointer disabled:opacity-50"
+                  >
+                    <Undo2 className="w-4 h-4" />
+                    撤销清空
+                  </button>
                   <button
                     onClick={handleCommit}
                     disabled={busy}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold px-5 py-2.5 shadow cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold px-5 py-2 shadow cursor-pointer disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     确认清洗并导入系统
                   </button>
                 </div>
               </div>
+
+              {/* Uploaded / Staged File List with per-file cancel */}
+              {preview.files?.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">
+                      已暂存待导入文件清单（{preview.files.length} 份）
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+                    {preview.files.map((fr: any) => (
+                      <div
+                        key={fr.file}
+                        className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                          fr.status === 'error'
+                            ? 'bg-rose-50 border-rose-200 text-rose-800'
+                            : 'bg-slate-50 border-slate-200 text-slate-700'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold truncate flex items-center gap-1.5" title={fr.file}>
+                            <FileSpreadsheet className="w-3.5 h-3.5 shrink-0 text-sky-600" />
+                            <span className="truncate">{fr.file}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                            {fr.status === 'error'
+                              ? `读取失败：${fr.error || ''}`
+                              : `${fr.units?.length ? fr.units.join('、') : '未识别单位'} · ${fr.raw_rows}人${
+                                  fr.relay_rows ? ` / ${fr.relay_rows}项接力` : ''
+                                }`}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRemovePreviewFile(fr.file)}
+                          title={`移除文件 ${fr.file}`}
+                          className="shrink-0 inline-flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 px-2 py-1 text-[11px] font-medium text-slate-600 cursor-pointer disabled:opacity-40"
+                        >
+                          <X className="w-3 h-3" /> 移除
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Warnings */}
               {preview.warnings?.length > 0 && (
@@ -747,67 +914,161 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
       {/* TAB 4: RELAYS */}
       {subTab === 'relays' && (
         <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="font-bold text-slate-800">
-                接力报名队伍列表 ({relayEntries.length})
-                <HelpTip text="同一单位单接力项目超过 4 人时，可点击右侧「按 4 人拆队」拆成 A队、B队分别占道比赛。" />
+              <h3 className="font-bold text-slate-800 inline-flex items-center gap-1.5">
+                <span>接力报名队伍列表 ({relayEntries.length})</span>
+                <HelpTip
+                  title="接力以队伍为单位报名"
+                  text={
+                    '• 接力报名以参赛单位为主体，无需在报名阶段确定具体棒次人选，秩序册仅印制队伍名称。\n' +
+                    '• 接力场次开赛前，可在此处或「成绩录入」页点击「登记棒次」从本单位本次已报名名单中选定 1–4 棒队员。\n' +
+                    '• 棒次人选为可选项：不填则出成绩时仅显示队名；填写后出成绩时自动展示具体人选。'
+                  }
+                />
               </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                以参赛单位为单位报名接力，具体棒次人选可留空，开赛前再按需登记
+              </p>
             </div>
+            <button
+              type="button"
+              disabled={units.length === 0 || relayEvents.length === 0}
+              onClick={() => {
+                const defaultEvId = relayEvents[0]?.id || 0;
+                const defaultUnitId = units[0]?.id || 0;
+                setRelayModal({
+                  event_id: defaultEvId,
+                  unit_id: defaultUnitId,
+                  relay_team_label: suggestRelayLabel(defaultUnitId, defaultEvId),
+                  seed_time_str: '',
+                  is_exhibition: false,
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold px-3.5 py-2 shadow-xs cursor-pointer disabled:opacity-40"
+            >
+              <Plus className="w-4 h-4" /> 手动添加接力队
+            </button>
           </div>
+          {relayEvents.length === 0 && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs text-amber-900">
+              当前赛程中暂无接力项目，请先在「赛事设置 → 场次、组别与赛程」中添加接力项目。
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b bg-slate-50 text-xs text-slate-600">
                   <th className="py-2 px-3 text-left">接力项目</th>
                   <th className="py-2 px-3 text-left">队伍名称</th>
+                  <th className="py-2 px-3 text-left">参赛单位</th>
                   <th className="py-2 px-3 text-center">类型</th>
-                  <th className="py-2 px-3 text-left">队员名单（人数）</th>
+                  <th className="py-2 px-3 text-left">棒次人选（可选·开赛前登记）</th>
                   <th className="py-2 px-3 text-right">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {relayEntries.map((re) => (
-                  <tr key={re.id} className={re.is_exhibition ? 'bg-amber-50/40' : ''}>
-                    <td className="py-2.5 px-3 font-medium">{re.event_name}</td>
-                    <td className="py-2.5 px-3 font-semibold text-slate-900">{re.relay_team_label || re.unit_name}</td>
-                    <td className="py-2.5 px-3 text-center">
-                      {re.is_exhibition ? (
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">测试</span>
-                      ) : (
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-50 text-sky-700">正式</span>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 text-xs text-slate-700">
-                      <span className="font-semibold mr-1.5">[{re.relay_members.length}人]</span>
-                      {re.relay_members.map((m) => m.name).join('、')}
-                    </td>
-                    <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-2">
-                      {re.relay_members.length > 4 && (
-                        <button
-                          onClick={async () => {
-                            await api.splitRelay(meet.id, re.id, 4);
-                            await loadAll();
-                            onToast('已按每 4 人拆分为多支接力队');
-                          }}
-                          className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold cursor-pointer"
-                        >
-                          <Split className="w-3.5 h-3.5" /> 按 4 人拆队
-                        </button>
-                      )}
-                      <button
-                        onClick={async () => {
-                          if (!confirm('确定删除该接力报名队？')) return;
-                          await api.deleteEntry(meet.id, re.id);
-                          await loadAll();
-                        }}
-                        className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4 inline" />
-                      </button>
+                {relayEntries.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-xs text-slate-400">
+                      暂无接力报名队伍，点击右上角「手动添加接力队」或通过 Excel 批量导入。
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  relayEntries.map((re) => (
+                    <tr key={re.id} className={re.is_exhibition ? 'bg-amber-50/40' : 'hover:bg-slate-50/60'}>
+                      <td className="py-2.5 px-3 font-medium">{re.event_name}</td>
+                      <td className="py-2.5 px-3 font-semibold text-slate-900">
+                        {re.relay_team_label || re.unit_name}
+                        {re.seed_time_str && (
+                          <span className="ml-2 text-[11px] font-mono text-slate-400">报名 {re.seed_time_str}</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-xs text-slate-600">{re.unit_name}</td>
+                      <td className="py-2.5 px-3 text-center">
+                        {re.is_exhibition ? (
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">测试</span>
+                        ) : (
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-50 text-sky-700">正式</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-xs text-slate-700">
+                        {re.relay_members.length > 0 ? (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {re.relay_members.map((m, idx) => (
+                              <span
+                                key={idx}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px]"
+                              >
+                                <span className="text-indigo-500 font-semibold">{m.leg || idx + 1}棒</span>
+                                <span>{m.name}</span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400 italic">未登记（开赛前可选填，出成绩仅显队名）</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setLineupTarget(re)}
+                          className={`inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg border font-medium cursor-pointer ${
+                            re.relay_members.length > 0
+                              ? 'border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800'
+                              : 'border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-800'
+                          }`}
+                        >
+                          <Users className="w-3.5 h-3.5" />
+                          {re.relay_members.length > 0 ? '修改棒次' : '登记棒次'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRelayModal({
+                              id: re.id,
+                              event_id: re.event_id,
+                              unit_id: re.unit_id,
+                              relay_team_label: re.relay_team_label || re.unit_name,
+                              seed_time_str: re.seed_time_str || '',
+                              is_exhibition: re.is_exhibition,
+                            })
+                          }
+                          className="p-1 text-slate-500 hover:text-sky-700 cursor-pointer"
+                          title="编辑接力队信息"
+                        >
+                          <Edit3 className="w-4 h-4 inline" />
+                        </button>
+                        {re.relay_members.length > 4 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.splitRelay(meet.id, re.id, 4);
+                              await loadAll();
+                              onToast('已按每 4 人拆分为多支接力队');
+                            }}
+                            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold cursor-pointer"
+                          >
+                            <Split className="w-3.5 h-3.5" /> 拆队
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!confirm(`确定删除接力报名队「${re.relay_team_label || re.unit_name}」？`)) return;
+                            await api.deleteEntry(meet.id, re.id);
+                            await loadAll();
+                            await onMeetUpdated();
+                          }}
+                          className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          title="删除"
+                        >
+                          <Trash2 className="w-4 h-4 inline" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -997,6 +1258,149 @@ export const RegistrationPage: React.FC<Props> = ({ meet, onMeetUpdated, onToast
             </div>
           </form>
         </div>
+      )}
+
+      {/* Relay Team Create / Edit Modal */}
+      {relayModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={saveRelayModal}
+            className="bg-white rounded-2xl max-w-md w-full p-6 shadow-xl space-y-4"
+          >
+            <h3 className="text-lg font-bold text-slate-800">
+              {relayModal.id ? '编辑接力报名队' : '手动添加接力队伍'}
+            </h3>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">接力项目 *</label>
+                <select
+                  value={relayModal.event_id}
+                  onChange={(e) => {
+                    const nextEvId = Number(e.target.value);
+                    setRelayModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            event_id: nextEvId,
+                            relay_team_label: prev.id
+                              ? prev.relay_team_label
+                              : suggestRelayLabel(prev.unit_id, nextEvId),
+                          }
+                        : null
+                    );
+                  }}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  {relayEvents.map((ev) => (
+                    <option key={ev.id} value={ev.id}>
+                      第 {ev.event_no} 项 · {ev.full_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">参赛单位 *</label>
+                <select
+                  value={relayModal.unit_id}
+                  onChange={(e) => {
+                    const nextUnitId = Number(e.target.value);
+                    setRelayModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            unit_id: nextUnitId,
+                            relay_team_label: prev.id
+                              ? prev.relay_team_label
+                              : suggestRelayLabel(nextUnitId, prev.event_id),
+                          }
+                        : null
+                    );
+                  }}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                >
+                  {units.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  队伍名称（秩序册/成绩表展示，同单位多队可加 A队/B队）
+                </label>
+                <input
+                  required
+                  value={relayModal.relay_team_label}
+                  onChange={(e) => setRelayModal({ ...relayModal, relay_team_label: e.target.value })}
+                  placeholder="例如：材料科学与工程学院 / A队"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  报名成绩（可选，如 1:52.30，不填则随机抽道）
+                </label>
+                <input
+                  value={relayModal.seed_time_str}
+                  onChange={(e) => setRelayModal({ ...relayModal, seed_time_str: e.target.value })}
+                  placeholder="可选，例如 1:52.30"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-amber-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={relayModal.is_exhibition}
+                  onChange={(e) => setRelayModal({ ...relayModal, is_exhibition: e.target.checked })}
+                />
+                标记为「测试组」（不计名次和分数，排在最后一组高编号边道）
+              </label>
+              {!relayModal.id && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600">
+                  无需在报名时指定具体队员，秩序册仅显示队伍名称；开赛前可随时点击「登记棒次」补充具体人选。
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRelayModal(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 text-sm cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 cursor-pointer"
+              >
+                {relayModal.id ? '保存修改' : '确认添加'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Optional Relay Lineup Modal */}
+      {lineupTarget && (
+        <RelayLineupModal
+          meetId={meet.id}
+          entryId={lineupTarget.id}
+          teamLabel={lineupTarget.relay_team_label || lineupTarget.unit_name}
+          unitId={lineupTarget.unit_id}
+          unitName={lineupTarget.unit_name}
+          eventName={lineupTarget.event_name}
+          eventGender={lineupTarget.event_gender || '混合'}
+          relaySize={lineupTarget.event_relay_size || 4}
+          initialMembers={lineupTarget.relay_members || []}
+          unitAthletes={athletes.filter((a) => a.unit_id === lineupTarget.unit_id)}
+          onClose={() => setLineupTarget(null)}
+          onSaved={async () => {
+            await loadAll();
+            await onMeetUpdated();
+          }}
+          onToast={onToast}
+        />
       )}
     </div>
   );

@@ -257,6 +257,11 @@ class ImportCommitRequest(BaseModel):
     auto_split_exhibition_relay: bool = False  # backward-compatible alias
 
 
+class ImportReauditRequest(BaseModel):
+    preview_data: Dict[str, Any]
+    remove_files: List[str] = Field(default_factory=list)
+
+
 class SeedRequest(BaseModel):
     event_ids: Optional[List[int]] = None  # None = all active unlocked events
     random_seed: Optional[int] = None
@@ -281,6 +286,9 @@ class LaneResultInput(BaseModel):
     watch1_str: Optional[str] = None
     watch2_str: Optional[str] = None
     watch3_str: Optional[str] = None
+    watches_str: Optional[List[Optional[str]]] = None
+    reaction_time_str: Optional[str] = None
+    splits: Optional[List[Dict[str, Any]]] = None  # [{distance: int, cum_str: str}]
     status: str = "OK"  # PENDING / OK / DNS_EXCUSED / DNS_UNEXCUSED / DNF / DSQ / DQ_IMPERSONATION
     dq_reason: str = ""
     remark: Optional[str] = None

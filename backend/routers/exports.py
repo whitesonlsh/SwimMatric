@@ -12,6 +12,7 @@ from backend.database import get_db
 from backend.models import Athlete, Entry, Event, Meet, Official, Unit
 from backend.routers.heats import get_all_heats
 from backend.routers.meets import _serialize_meet
+from backend.schemas import format_event_full_name
 from backend.services.backup import create_backup_zip_bytes, restore_backup_zip_bytes
 from backend.services.exports_docx import (
     export_bulletin_docx,
@@ -197,15 +198,14 @@ def get_print_bundle(meet_id: int, event_id: Optional[int] = None, max_rank: int
     officials = db.query(Official).filter(Official.meet_id == meet_id).order_by(Official.sort_order, Official.id).all()
 
     ath_events = defaultdict(list)
+    unit_relay_counts = defaultdict(lambda: defaultdict(int))
     for ent in entries:
         ev = event_map.get(ent.event_id)
         if not ev:
             continue
         if ent.is_relay_team:
-            for mem in json.loads(ent.relay_members_json or "[]"):
-                aid = mem.get("athlete_id")
-                if aid and ev.name not in ath_events[aid]:
-                    ath_events[aid].append(ev.name)
+            r_label = format_event_full_name(ev.gender, ev.name) + ("(测试)" if ent.is_exhibition else "")
+            unit_relay_counts[ent.unit_id][r_label] += 1
         elif ent.athlete_id and ev.name not in ath_events[ent.athlete_id]:
             ath_events[ent.athlete_id].append(ev.name)
 
@@ -224,6 +224,10 @@ def get_print_bundle(meet_id: int, event_id: Optional[int] = None, max_rank: int
     units_full = []
     for u in units:
         ul = aths_by_unit.get(u.id, [])
+        r_list = [
+            f"{lbl}×{cnt}队" if cnt > 1 else lbl
+            for lbl, cnt in unit_relay_counts.get(u.id, {}).items()
+        ]
         units_full.append({
             "id": u.id,
             "name": u.name,
@@ -235,6 +239,7 @@ def get_print_bundle(meet_id: int, event_id: Optional[int] = None, max_rank: int
             "women_count": sum(1 for a in ul if a["gender"] == "女"),
             "exhibition_count": sum(1 for a in ul if a["is_exhibition"]),
             "total_count": len(ul),
+            "relay_events": r_list,
             "athletes": ul,
         })
 

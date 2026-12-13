@@ -39,15 +39,15 @@ export const DashboardPage: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const restoreInputRef = useRef<HTMLInputElement>(null);
 
-  const createStandardPreset = async () => {
+  const createScutJinyangguangPreset = async () => {
     setBusy(true);
     try {
       const m = await api.createMeet({
-        name: '高校游泳比赛（标准19项模板）',
-        preset: 'university_standard',
+        name: '',
+        preset: 'scut_jinyangguang',
       });
       await onRefreshMeets(m.id);
-      onToast('已创建高校标准赛模板（含 19 个常规短距离项目与普通/测试组）');
+      onToast('已创建华南理工大学“金阳光杯”游泳挑战赛模板（含历届通用规程、19 项赛程与阳光/测试组）');
     } catch (e: any) {
       onToast(e.message, 'err');
     } finally {
@@ -164,12 +164,12 @@ export const DashboardPage: React.FC<Props> = ({
           </div>
           <div className="flex flex-wrap gap-2">
             <button
-              onClick={createStandardPreset}
+              onClick={createScutJinyangguangPreset}
               disabled={busy}
               className="inline-flex items-center gap-1.5 rounded-xl bg-white text-sky-900 px-4 py-2 text-sm font-semibold shadow hover:bg-sky-50 transition cursor-pointer disabled:opacity-50"
             >
               <Sparkles className="w-4 h-4 text-amber-500" />
-              创建高校标准赛模板
+              创建华南理工大学金阳光杯模板
             </button>
             <button
               onClick={() => setShowCreate(true)}
@@ -274,7 +274,7 @@ export const DashboardPage: React.FC<Props> = ({
         <h2 className="text-base font-bold text-slate-800 mb-3">全部赛事列表 ({meets.length})</h2>
         {meets.length === 0 ? (
           <div className="text-center py-10 text-slate-500 text-sm">
-            还没有赛事，请点击上方「创建高校标准赛模板」或「新建自定义赛事」。
+            还没有赛事，请点击上方「创建华南理工大学金阳光杯模板」或「新建自定义赛事」。
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">

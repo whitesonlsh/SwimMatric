@@ -32,6 +32,12 @@ DEFAULT_MEET_CONFIG = {
     "heat_duration_minutes": 3,
     "use_short_unit_name_in_heats": False,
     "strip_school_prefix": "",
+    "timing_entry_mode": "single",     # "single" | "multi_watch"
+    "watch_count": 3,                  # 多表取中位模式下的手表数量 (2..8)
+    "enable_rt": False,                # 是否开启 R.T. 出发反应时
+    "enable_splits": False,            # 是否开启分段成绩记录
+    "split_interval_400plus": 50,      # 400m及以上分段步长 (50 或 100)
+    "show_behind": True,               # 成绩表是否显示「落后」列
     "sessions": [
         {"no": 1, "date": "", "period": "上午", "start_time": "08:30", "label": "第1场（上午 08:30）"}
     ],
@@ -255,8 +261,12 @@ class LaneAssignment(Base):
     watch1_ms = Column(Integer, nullable=True)
     watch2_ms = Column(Integer, nullable=True)
     watch3_ms = Column(Integer, nullable=True)
+    watches_json = Column(Text, default="[]")  # [w1_ms, w2_ms, ..., wN_ms]
     result_time_ms = Column(Integer, nullable=True)
     result_time_str = Column(String(30), default="")
+    reaction_time_ms = Column(Integer, nullable=True)
+    reaction_time_str = Column(String(20), default="")
+    splits_json = Column(Text, default="[]")  # [{distance, cum_ms, cum_str, lap_ms, lap_str}]
 
     # Status: PENDING / OK / DNS_EXCUSED / DNS_UNEXCUSED / DNF / DSQ / DQ_IMPERSONATION
     status = Column(String(30), default="PENDING")

@@ -41,6 +41,12 @@ export interface MeetConfig {
   heat_duration_minutes: number;
   use_short_unit_name_in_heats: boolean;
   strip_school_prefix: string;
+  timing_entry_mode?: 'single' | 'multi_watch' | 'three_watch';
+  watch_count?: number;
+  enable_rt?: boolean;
+  enable_splits?: boolean;
+  split_interval_400plus?: number;
+  show_behind?: boolean;
   sessions: SessionConfig[];
   certificate_layout: CertificateLayout;
 }
@@ -175,18 +181,30 @@ export interface AthleteItem {
 export interface EntryItem {
   id: number;
   event_id: number;
+  event_no?: number;
+  event_gender?: string;
+  event_relay_size?: number;
   event_name: string;
   unit_id: number;
   unit_name: string;
+  unit_short_name?: string;
   athlete_id: number | null;
   athlete_name: string;
   is_relay_team: boolean;
   relay_team_label: string;
-  relay_members: Array<{ athlete_id: number; name: string; student_id?: string; leg?: number }>;
+  relay_members: Array<{ athlete_id: number; name: string; student_id?: string; gender?: string; leg?: number }>;
   seed_time_str: string;
   seed_time_ms: number | null;
   is_exhibition: boolean;
   remark: string;
+}
+
+export interface SplitRecord {
+  distance: number;
+  cum_ms: number;
+  cum_str: string;
+  lap_ms: number | null;
+  lap_str: string;
 }
 
 export interface LaneItem {
@@ -210,6 +228,12 @@ export interface LaneItem {
   watch1_str?: string;
   watch2_str?: string;
   watch3_str?: string;
+  watches_str?: string[];
+  reaction_time_ms?: number | null;
+  reaction_time_str?: string;
+  splits?: SplitRecord[];
+  behind_ms?: number | null;
+  behind_str?: string;
   result_time_ms?: number | null;
   result_time_str: string;
   status: string;

@@ -81,13 +81,11 @@ export function previewFormatTime(raw: string): { formatted: string; error: stri
   return { formatted, error };
 }
 
-export function previewHandWatches(
-  w1?: string,
-  w2?: string,
-  w3?: string
+export function previewMultiWatches(
+  watches: Array<string | undefined>
 ): { formatted: string; hasError: boolean } {
   const valid: number[] = [];
-  for (const raw of [w1, w2, w3]) {
+  for (const raw of watches) {
     if (!raw || !raw.trim()) continue;
     const p = parseTimePreviewMs(raw);
     if (p.error) return { formatted: '', hasError: true };
@@ -95,12 +93,135 @@ export function previewHandWatches(
   }
   if (valid.length === 0) return { formatted: '', hasError: false };
   valid.sort((a, b) => a - b);
-  let outMs = valid[0];
-  if (valid.length === 2) {
-    const avg = (valid[0] + valid[1]) / 2.0;
+  const n = valid.length;
+  let outMs: number;
+  if (n % 2 === 1) {
+    outMs = valid[Math.floor(n / 2)];
+  } else {
+    const avg = (valid[n / 2 - 1] + valid[n / 2]) / 2.0;
     outMs = Math.floor((avg + 5.0) / 10.0) * 10;
-  } else if (valid.length === 3) {
-    outMs = valid[1];
   }
   return { formatted: formatMsToSwimTime(outMs), hasError: false };
+}
+
+export function previewHandWatches(
+  w1?: string,
+  w2?: string,
+  w3?: string
+): { formatted: string; hasError: boolean } {
+  return previewMultiWatches([w1, w2, w3]);
+}
+
+export function parseRtPreview(raw: string): { ms: number | null; formatted: string; error: string } {
+  const s = (raw || '').trim();
+  if (!s) return { ms: null, formatted: '', error: '' };
+  let norm = s.replace(/[。，,]/g, '.').replace(/\s+/g, '');
+  let sign = 1;
+  if (norm.startsWith('-')) {
+    sign = -1;
+    norm = norm.slice(1);
+  } else if (norm.startsWith('+')) {
+    norm = norm.slice(1);
+  }
+  if (!norm) return { ms: null, formatted: '', error: '格式有误' };
+  let ms: number;
+  if (/^\d{2}$/.test(norm)) {
+    ms = sign * parseInt(norm, 10) * 10;
+  } else {
+    if (norm.startsWith('.')) norm = '0' + norm;
+    const m = norm.match(/^(\d+)(?:\.(\d+))?$/);
+    if (!m) return { ms: null, formatted: '', error: '如 0.68 或 68' };
+    const sec = parseInt(m[1], 10);
+    const frac = m[2] || '0';
+    const msFrac =
+      frac.length === 1
+        ? parseInt(frac, 10) * 100
+        : frac.length === 2
+        ? parseInt(frac, 10) * 10
+        : Math.round(parseFloat('0.' + frac) * 1000);
+    ms = sign * (sec * 1000 + msFrac);
+  }
+  if (ms < -1000 || ms > 9990) {
+    return { ms: null, formatted: '', error: '超出 -1.00~9.99' };
+  }
+  const absCs = Math.round(Math.abs(ms) / 10);
+  const outSec = Math.floor(absCs / 100);
+  const outCs = absCs % 100;
+  const formatted = `${ms < 0 ? '-' : ''}${outSec}.${String(outCs).padStart(2, '0')}`;
+  return { ms, formatted, error: '' };
+}
+
+export function getEventSplitDistances(poolLength: number, distance: number, longStep = 50): number[] {
+  const pool = poolLength === 25 ? 25 : 50;
+  const dist = Number(distance || 0);
+  if (dist <= pool) return [];
+  let step = pool;
+  if (dist >= 400) {
+    step = [25, 50, 100].includes(longStep) ? longStep : pool;
+    if (pool === 50 && step === 25) step = 50;
+  }
+  const pts: number[] = [];
+  for (let d = step; d <= dist; d += step) {
+    pts.push(d);
+  }
+  if (pts.length === 0 || pts[pts.length - 1] !== dist) {
+    pts.push(dist);
+  }
+  return pts;
+}
+
+export interface ComputedSplitPreview {
+  distance: number;
+  cumMs: number | null;
+  cumFormatted: string;
+  lapMs: number | null;
+  lapFormatted: string;
+  error: string;
+}
+
+export function previewSplits(
+  distances: number[],
+  splitMap: Record<number, string>
+): ComputedSplitPreview[] {
+  let prevMs: number | null = null;
+  let prevHadVal = true;
+  return distances.map((dist, idx) => {
+    const raw = (splitMap?.[dist] || '').trim();
+    if (!raw) {
+      prevHadVal = false;
+      return { distance: dist, cumMs: null, cumFormatted: '', lapMs: null, lapFormatted: '', error: '' };
+    }
+    const parsed = parseTimePreviewMs(raw);
+    if (parsed.error || parsed.ms === null) {
+      prevHadVal = false;
+      return { distance: dist, cumMs: null, cumFormatted: '', lapMs: null, lapFormatted: '', error: parsed.error || '格式有误' };
+    }
+    if (prevMs !== null && parsed.ms < prevMs) {
+      prevHadVal = false;
+      return {
+        distance: dist,
+        cumMs: parsed.ms,
+        cumFormatted: parsed.formatted,
+        lapMs: null,
+        lapFormatted: '',
+        error: '需 ≥ 上一段',
+      };
+    }
+    let lapMs: number | null = null;
+    if (idx === 0) {
+      lapMs = parsed.ms;
+    } else if (prevHadVal && prevMs !== null) {
+      lapMs = parsed.ms - prevMs;
+    }
+    prevMs = parsed.ms;
+    prevHadVal = true;
+    return {
+      distance: dist,
+      cumMs: parsed.ms,
+      cumFormatted: parsed.formatted,
+      lapMs,
+      lapFormatted: lapMs !== null ? formatMsToSwimTime(lapMs) : '',
+      error: '',
+    };
+  });
 }

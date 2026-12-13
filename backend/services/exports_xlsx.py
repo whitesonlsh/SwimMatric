@@ -83,6 +83,7 @@ def export_program_xlsx(db: Session, meet: Meet) -> bytes:
         aths_by_unit[a.unit_id].append(a)
 
     ath_events = defaultdict(list)
+    unit_relay_counts = defaultdict(lambda: defaultdict(int))
     entries_by_ev = defaultdict(list)
     for ent in entries:
         entries_by_ev[ent.event_id].append(ent)
@@ -90,10 +91,8 @@ def export_program_xlsx(db: Session, meet: Meet) -> bytes:
         if not ev:
             continue
         if ent.is_relay_team:
-            for m in json.loads(ent.relay_members_json or "[]"):
-                aid = m.get("athlete_id")
-                if aid and ev.name not in ath_events[aid]:
-                    ath_events[aid].append(ev.name)
+            r_lbl = format_event_full_name(ev.gender, ev.name) + ("(测试)" if ent.is_exhibition else "")
+            unit_relay_counts[ent.unit_id][r_lbl] += 1
         elif ent.athlete_id and ev.name not in ath_events[ent.athlete_id]:
             ath_events[ent.athlete_id].append(ev.name)
 
@@ -144,6 +143,12 @@ def export_program_xlsx(db: Session, meet: Meet) -> bytes:
         _style_cell(ws2.cell(row_i, 1, f"{u.name}（{len(ul)}人）"), font=FONT_SUB, align=ALIGN_LEFT, fill=FILL_HDR)
         row_i += 1
         meta = f"领队：{u.leader or '-'}    教练：{u.coach or '-'}    工作人员：{u.staff or '-'}"
+        u_relays = [
+            f"{lbl}×{cnt}队" if cnt > 1 else lbl
+            for lbl, cnt in unit_relay_counts.get(u.id, {}).items()
+        ]
+        if u_relays:
+            meta += f"    接力报名：{'、'.join(u_relays)}"
         ws2.merge_cells(start_row=row_i, start_column=1, end_row=row_i, end_column=7)
         _style_cell(ws2.cell(row_i, 1, meta), font=FONT_BODY, align=ALIGN_LEFT, fill=FILL_SUB)
         row_i += 1
@@ -254,9 +259,8 @@ def export_program_xlsx(db: Session, meet: Meet) -> bytes:
                     sev = event_map[la.event_id]
                     ev_tag = f" [{sev.gender}{sev.name}]" if sev.gender in ("男", "女") else f" [{sev.name}]"
                 if ent.is_relay_team:
-                    mems = json.loads(ent.relay_members_json or "[]")
                     top_txt = (ent.relay_team_label or u_str) + ("(测试)" if ent.is_exhibition else "") + ev_tag
-                    bot_txt = " ".join(m.get("name", "") for m in mems[:4])
+                    bot_txt = ""
                 else:
                     ath = athlete_map.get(ent.athlete_id)
                     top_txt = (ath.name if ath else "") + ("(测试)" if ent.is_exhibition else "")
@@ -322,11 +326,11 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
     for col, w in [(1, 8), (2, 30), (3, 10), (4, 10), (5, 10), (6, 10)]:
         ws2.column_dimensions[get_column_letter(col)].width = w
 
-    # 3. 项目成绩表
+    # 3. 项目成绩表 (Reference-aligned: NO 组名次 column, dynamic R.T. / splits / 落后 / 得分 / 备注)
+    cfg = parse_meet_config(meet.config_json)
+    use_short = bool(cfg.get("use_short_unit_name_in_heats", False))
+    pool_tag = "（25米短池）" if meet.pool_length == 25 else ""
     ws3 = wb.create_sheet("项目成绩表")
-    ws3.merge_cells("A1:G1")
-    ws3["A1"] = f"{meet.name} — 比赛项目(名次)成绩表"
-    _style_cell(ws3["A1"], font=FONT_TITLE, border=None)
 
     events = (
         db.query(Event)
@@ -337,6 +341,7 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
     res_by_eid = {r["event_id"]: r for r in get_all_events_ranked_results(db, meet, include_cancelled=False)}
     ev_results = []
     unit_ev_pts = defaultdict(lambda: defaultdict(float))
+    max_cols_used = 7
     r = 3
     for ev in events:
         res = res_by_eid.get(ev.id, {})
@@ -344,10 +349,42 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
         items = res.get("items", [])
         if not items:
             continue
-        ws3.merge_cells(start_row=r, start_column=1, end_row=r, end_column=7)
-        _style_cell(ws3.cell(r, 1, f"{ev.event_no}、{res['full_name']}   {ev.round_type}"), font=FONT_SUB, align=ALIGN_LEFT, fill=FILL_HDR)
+
+        show_rt = bool(res.get("enable_rt"))
+        split_dists = res.get("split_distances") or [] if res.get("enable_splits") else []
+        show_splits = len(split_dists) > 0
+        show_behind = bool(res.get("show_behind"))
+        show_points = bool(res.get("has_points"))
+        show_remarks = bool(res.get("has_remarks"))
+
+        headers = ["名次", "组/道", "单位", "运动员"]
+        if show_rt:
+            headers.append("R.T.")
+        if show_splits:
+            headers.extend([f"{d}M" for d in split_dists])
+        headers.append("成绩")
+        if show_behind:
+            headers.append("落后")
+        if show_points:
+            headers.append("得分")
+        if show_remarks:
+            headers.append("备注")
+
+        ncols = len(headers)
+        max_cols_used = max(max_cols_used, ncols)
+        sess_short = res.get("session_short") or ""
+        left_top = "，".join(x for x in (sess_short, f"第{ev.event_no}项") if x)
+        date_str = res.get("session_date") or ""
+        venue_str = f"{res.get('venue') or meet.venue or ''}{pool_tag}"
+        hdr_line = f"{left_top}  {res['full_name']}（{ev.round_type}）"
+        meta_right = "  ".join(x for x in (date_str, venue_str) if x)
+        if meta_right:
+            hdr_line += f"    [{meta_right}]"
+
+        ws3.merge_cells(start_row=r, start_column=1, end_row=r, end_column=ncols)
+        _style_cell(ws3.cell(r, 1, hdr_line), font=FONT_SUB, align=ALIGN_LEFT, fill=FILL_HDR)
         r += 1
-        for ci, h in enumerate(["名次", "姓名", "代表队", "组名次", "成绩", "得分", "备注"], 1):
+        for ci, h in enumerate(headers, 1):
             _style_cell(ws3.cell(r, ci, h), font=FONT_HDR, fill=FILL_SUB)
         r += 1
         for it in items:
@@ -355,17 +392,61 @@ def export_results_book_xlsx(db: Session, meet: Meet) -> bytes:
                 unit_ev_pts[it["unit_name"]][ev.id] += it["points"]
             fill = FILL_EXH if it["is_exhibition"] else None
             rk_txt = f"{it['overall_rank']}(并)" if (it["overall_rank"] and it.get("is_tied")) else (it["overall_rank"] or "")
-            _style_cell(ws3.cell(r, 1, rk_txt), font=FONT_BOLD, fill=fill)
-            _style_cell(ws3.cell(r, 2, it["name"]), font=FONT_BOLD, fill=fill)
-            _style_cell(ws3.cell(r, 3, it["unit_name"]), align=ALIGN_LEFT, fill=fill)
-            _style_cell(ws3.cell(r, 4, it["heat_rank"] or ""), fill=fill)
-            _style_cell(ws3.cell(r, 5, it["result_time_str"]), fill=fill)
-            _style_cell(ws3.cell(r, 6, it["points"] if it["points"] else ""), fill=fill)
-            _style_cell(ws3.cell(r, 7, it["remark"]), fill=fill)
+            hl = f"{it['heat_no']}/{it['lane_no']}" if it.get("heat_no") else ""
+            if it.get("is_relay_team"):
+                unit_txt = it.get("name") or it.get("unit_name") or ""
+                ath_txt = "、".join(m.get("name", "") for m in (it.get("relay_members") or []) if m.get("name"))
+            else:
+                unit_txt = (it.get("unit_short_name") or it.get("unit_name") or "") if use_short else (it.get("unit_name") or "")
+                ath_txt = it.get("name") or ""
+
+            col_i = 1
+            _style_cell(ws3.cell(r, col_i, rk_txt), font=FONT_BOLD, fill=fill)
+            col_i += 1
+            _style_cell(ws3.cell(r, col_i, hl), fill=fill)
+            col_i += 1
+            _style_cell(ws3.cell(r, col_i, unit_txt), align=ALIGN_LEFT, fill=fill)
+            col_i += 1
+            _style_cell(ws3.cell(r, col_i, ath_txt), font=FONT_BOLD, align=ALIGN_LEFT, fill=fill)
+            col_i += 1
+            if show_rt:
+                _style_cell(ws3.cell(r, col_i, it.get("reaction_time_str") or ""), fill=fill)
+                col_i += 1
+            if show_splits:
+                sp_map = {int(s["distance"]): s for s in (it.get("splits") or []) if s.get("distance")}
+                for d in split_dists:
+                    sp = sp_map.get(d)
+                    sp_txt = ""
+                    if sp:
+                        sp_txt = sp.get("cum_str") or ""
+                        if sp.get("lap_str"):
+                            sp_txt += f"\n({sp['lap_str']})"
+                    _style_cell(ws3.cell(r, col_i, sp_txt), fill=fill)
+                    col_i += 1
+                ws3.row_dimensions[r].height = 28
+            _style_cell(ws3.cell(r, col_i, it["result_time_str"]), font=FONT_BOLD, fill=fill)
+            col_i += 1
+            if show_behind:
+                _style_cell(ws3.cell(r, col_i, it.get("behind_str") or ""), fill=fill)
+                col_i += 1
+            if show_points:
+                _style_cell(ws3.cell(r, col_i, it["points"] if it["points"] else ""), fill=fill)
+                col_i += 1
+            if show_remarks:
+                _style_cell(ws3.cell(r, col_i, it["remark"]), align=ALIGN_LEFT, fill=fill)
+                col_i += 1
             r += 1
         r += 1
-    for col, w in [(1, 8), (2, 16), (3, 28), (4, 8), (5, 12), (6, 8), (7, 18)]:
-        ws3.column_dimensions[get_column_letter(col)].width = w
+
+    ws3.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_cols_used)
+    ws3["A1"] = f"{meet.name} — 比赛项目(名次)成绩表"
+    _style_cell(ws3["A1"], font=FONT_TITLE, border=None)
+    ws3.column_dimensions["A"].width = 8
+    ws3.column_dimensions["B"].width = 9
+    ws3.column_dimensions["C"].width = 24
+    ws3.column_dimensions["D"].width = 18
+    for col in range(5, max_cols_used + 1):
+        ws3.column_dimensions[get_column_letter(col)].width = 13
 
     # 4. 项目名次表 (Top-8 horizontal matrix bucketed by actual rank 1..8)
     ws4 = wb.create_sheet("项目名次表")
@@ -458,12 +539,12 @@ def export_awards_xlsx(db: Session, meet: Meet, max_rank: int = 8) -> bytes:
         _style_cell(ws2.cell(1, ci, h), font=FONT_HDR, fill=FILL_HDR)
     ri = 2
     for a in awards["relay_awards"]:
-        mems = a.get("relay_members") or [{"name": a["name"], "student_id": ""}]
+        mems = a.get("relay_members") or [{"name": "", "student_id": ""}]
         for m in mems:
             _style_cell(ws2.cell(ri, 1, a["event_no"]))
             _style_cell(ws2.cell(ri, 2, a["event_name"]), align=ALIGN_LEFT)
             _style_cell(ws2.cell(ri, 3, a["rank_label"]), font=FONT_BOLD)
-            _style_cell(ws2.cell(ri, 4, a["unit_name"]), align=ALIGN_LEFT)
+            _style_cell(ws2.cell(ri, 4, a["name"] or a["unit_name"]), align=ALIGN_LEFT)
             _style_cell(ws2.cell(ri, 5, m.get("name", "")), font=FONT_BOLD)
             _style_cell(ws2.cell(ri, 6, m.get("student_id", "")))
             _style_cell(ws2.cell(ri, 7, a["result_time_str"]))
@@ -537,10 +618,11 @@ def export_registration_template_xlsx(db: Session, meet: Meet) -> bytes:
         for ci in range(1, 13):
             _style_cell(ws.cell(r, ci, ""))
 
-    # Event dropdowns from current meet events (stored on a hidden sheet to avoid Excel's 255-char inline formula limit)
+    # Event dropdowns from current meet events (individual events for athlete rows + dedicated unit relay section below)
     events = db.query(Event).filter(Event.meet_id == meet.id, Event.status != "cancelled").order_by(Event.sort_order).all()
-    men_evs = sorted(set(e.name for e in events if e.gender in ("男", "混合")))
-    women_evs = sorted(set(e.name for e in events if e.gender in ("女", "混合")))
+    men_evs = sorted(set(e.name for e in events if not e.is_relay and e.gender in ("男", "混合")))
+    women_evs = sorted(set(e.name for e in events if not e.is_relay and e.gender in ("女", "混合")))
+    relay_evs = [e for e in events if e.is_relay]
     if men_evs or women_evs:
         ws_list = wb.create_sheet("_项目列表")
         ws_list.sheet_state = "hidden"
@@ -562,9 +644,37 @@ def export_registration_template_xlsx(db: Session, meet: Meet) -> bytes:
     dv_t.add("H10:H19")
     dv_t.add("H22:H31")
 
-    _style_cell(ws.cell(34, 1, "填报说明："), font=FONT_HDR, align=ALIGN_LEFT, border=None)
-    _style_cell(ws.cell(35, 1, "1. 请直接填写学院规范全称、领队及联系方式；如需更多行可自由插入行。"), align=ALIGN_LEFT, border=None)
-    _style_cell(ws.cell(36, 1, "2. 参赛项目可直接点击下拉框选择；“类型”不填默认为比赛，专业/测试选手请填“测试”。"), align=ALIGN_LEFT, border=None)
+    cur_r = 34
+    if relay_evs:
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=6)
+        _style_cell(
+            ws.cell(cur_r, 1, "接力项目报名（以单位为单位报名，无需填写具体棒次人选，开赛前另行提交）"),
+            font=FONT_HDR,
+            align=ALIGN_LEFT,
+            fill=FILL_SUB,
+            border=None,
+        )
+        cur_r += 1
+        relay_headers = ["性别", "接力项目", "报队数(填1/2或留空)", "类型", "报名成绩(可选)"]
+        for ci, h in enumerate(relay_headers, 1):
+            _style_cell(ws.cell(cur_r, ci, h), font=FONT_HDR, fill=FILL_HDR)
+        cur_r += 1
+        rel_start_r = cur_r
+        for rev in relay_evs:
+            g_lbl = "男子" if rev.gender == "男" else ("女子" if rev.gender == "女" else rev.gender)
+            _style_cell(ws.cell(cur_r, 1, g_lbl))
+            _style_cell(ws.cell(cur_r, 2, rev.name), align=ALIGN_LEFT)
+            _style_cell(ws.cell(cur_r, 3, ""))
+            _style_cell(ws.cell(cur_r, 4, "比赛"))
+            _style_cell(ws.cell(cur_r, 5, ""))
+            cur_r += 1
+        dv_t.add(f"D{rel_start_r}:D{cur_r - 1}")
+        cur_r += 1
+
+    _style_cell(ws.cell(cur_r, 1, "填报说明："), font=FONT_HDR, align=ALIGN_LEFT, border=None)
+    _style_cell(ws.cell(cur_r + 1, 1, "1. 请直接填写学院规范全称、领队及联系方式；如需更多行可自由插入行。"), align=ALIGN_LEFT, border=None)
+    _style_cell(ws.cell(cur_r + 2, 1, "2. 个人参赛项目可直接点击下拉框选择；“类型”不填默认为比赛，专业/测试选手请填“测试”。"), align=ALIGN_LEFT, border=None)
+    _style_cell(ws.cell(cur_r + 3, 1, "3. 接力项目只需在下方接力报名区填写报队数，具体上场队员和棒次在接力场次开赛前提交即可（须在本次报名名单中）。"), align=ALIGN_LEFT, border=None)
 
     for col, w in [(1, 16), (2, 12), (3, 18), (4, 18), (5, 18), (6, 18), (7, 18), (8, 10), (9, 12), (10, 8), (11, 8), (12, 8)]:
         ws.column_dimensions[get_column_letter(col)].width = w

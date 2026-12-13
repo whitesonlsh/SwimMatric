@@ -1,7 +1,7 @@
 import json
 from collections import defaultdict
-from typing import Any, Dict, List
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from typing import Any, Dict, List, Optional
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
@@ -13,6 +13,7 @@ from backend.schemas import (
     EntryUpdate,
     FolderScanRequest,
     ImportCommitRequest,
+    ImportReauditRequest,
     UnitCreate,
     UnitUpdate,
     format_event_full_name,
@@ -22,6 +23,7 @@ from backend.services.importer import (
     audit_meet_entries,
     commit_import_preview,
     preview_and_audit_workbooks,
+    reaudit_preview_excluding_files,
     scan_local_folder_files,
 )
 from backend.services.scoring import parse_time_to_ms, recalculate_all_meet_results, recalculate_event_results
@@ -349,6 +351,56 @@ def delete_athlete(meet_id: int, athlete_id: int, db: Session = Depends(get_db))
 
 # ---- Entries (Individual + Relay Teams) ----
 
+def _validate_and_normalize_relay_members(
+    db: Session,
+    meet_id: int,
+    unit_id: int,
+    event: Optional[Event],
+    raw_members: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Validate optional relay lineup:
+      - Empty list [] is always valid (unit-based relay registration without pre-assigned swimmers).
+      - Every selected swimmer must be a registered athlete of the same unit in this meet.
+      - No duplicate athlete_id within the same relay team.
+      - If event is men-only or women-only, swimmer gender must match.
+    """
+    if not raw_members:
+        return []
+    ath_ids = [m.get("athlete_id") for m in raw_members if m.get("athlete_id")]
+    if len(ath_ids) != len(set(ath_ids)):
+        raise HTTPException(400, "同一接力队伍中不能重复选择同一名运动员")
+    athletes_map = {
+        a.id: a
+        for a in db.query(Athlete)
+        .filter(Athlete.meet_id == meet_id, Athlete.id.in_(ath_ids))
+        .all()
+    }
+    normalized: List[Dict[str, Any]] = []
+    for idx, m in enumerate(raw_members, 1):
+        aid = m.get("athlete_id")
+        if not aid:
+            continue
+        ath = athletes_map.get(int(aid))
+        if not ath:
+            raise HTTPException(400, "所选接力队员不在本次赛事报名名单中")
+        if ath.unit_id != unit_id:
+            raise HTTPException(400, f"运动员「{ath.name}」不属于该接力队所属参赛单位")
+        if event and event.gender in ("男", "女") and ath.gender != event.gender:
+            raise HTTPException(400, f"运动员「{ath.name}」（{ath.gender}）与项目「{format_event_full_name(event.gender, event.name)}」性别不符")
+        normalized.append({
+            "athlete_id": ath.id,
+            "name": ath.name,
+            "student_id": ath.student_id or "",
+            "gender": ath.gender,
+            "leg": int(m.get("leg") or idx),
+        })
+    normalized.sort(key=lambda x: x["leg"])
+    for idx, item in enumerate(normalized, 1):
+        item["leg"] = idx
+    return normalized
+
+
 @router.get("/meets/{meet_id}/entries")
 def list_entries(meet_id: int, event_id: int = 0, db: Session = Depends(get_db)):
     q = db.query(Entry).filter(Entry.meet_id == meet_id)
@@ -362,9 +414,13 @@ def list_entries(meet_id: int, event_id: int = 0, db: Session = Depends(get_db))
         {
             "id": e.id,
             "event_id": e.event_id,
+            "event_no": events[e.event_id].event_no if e.event_id in events else 0,
+            "event_gender": events[e.event_id].gender if e.event_id in events else "",
+            "event_relay_size": events[e.event_id].relay_size if e.event_id in events else 4,
             "event_name": format_event_full_name(events[e.event_id].gender, events[e.event_id].name) if e.event_id in events else "",
             "unit_id": e.unit_id,
             "unit_name": units[e.unit_id].name if e.unit_id in units else "",
+            "unit_short_name": (units[e.unit_id].short_name or units[e.unit_id].name) if e.unit_id in units else "",
             "athlete_id": e.athlete_id,
             "athlete_name": athletes[e.athlete_id].name if e.athlete_id in athletes else e.relay_team_label,
             "is_relay_team": e.is_relay_team,
@@ -381,30 +437,61 @@ def list_entries(meet_id: int, event_id: int = 0, db: Session = Depends(get_db))
 
 @router.post("/meets/{meet_id}/entries")
 def create_entry(meet_id: int, payload: EntryCreate, db: Session = Depends(get_db)):
+    ev = db.query(Event).filter(Event.id == payload.event_id, Event.meet_id == meet_id).first()
+    if not ev:
+        raise HTTPException(404, "比赛项目不存在")
+    unit = db.query(Unit).filter(Unit.id == payload.unit_id, Unit.meet_id == meet_id).first()
+    if not unit:
+        raise HTTPException(404, "参赛单位不存在")
+
     seed_ms = None
     if payload.seed_time_str:
         try:
             seed_ms = parse_time_to_ms(payload.seed_time_str)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
+
+    is_relay = bool(payload.is_relay_team or ev.is_relay)
+    relay_members: List[Dict[str, Any]] = []
+    relay_label = (payload.relay_team_label or "").strip()
+    if is_relay:
+        relay_members = _validate_and_normalize_relay_members(db, meet_id, unit.id, ev, payload.relay_members or [])
+        if not relay_label:
+            existing_cnt = (
+                db.query(Entry)
+                .filter(
+                    Entry.meet_id == meet_id,
+                    Entry.event_id == ev.id,
+                    Entry.unit_id == unit.id,
+                    Entry.is_relay_team == True,  # noqa: E712
+                )
+                .count()
+            )
+            if existing_cnt == 0:
+                relay_label = unit.name
+            else:
+                suffixes = ["A队", "B队", "C队", "D队", "E队", "F队"]
+                suf = suffixes[existing_cnt] if existing_cnt < len(suffixes) else f"{existing_cnt + 1}队"
+                relay_label = f"{unit.name}{suf}"
+
     ent = Entry(
         meet_id=meet_id,
         event_id=payload.event_id,
         unit_id=payload.unit_id,
         group_id=payload.group_id,
-        athlete_id=payload.athlete_id,
-        is_relay_team=payload.is_relay_team,
-        relay_team_label=payload.relay_team_label,
-        relay_members_json=json.dumps(payload.relay_members, ensure_ascii=False),
+        athlete_id=None if is_relay else payload.athlete_id,
+        is_relay_team=is_relay,
+        relay_team_label=relay_label,
+        relay_members_json=json.dumps(relay_members, ensure_ascii=False),
         seed_time_ms=seed_ms,
         seed_time_str=payload.seed_time_str,
         is_exhibition=payload.is_exhibition,
-        remark=payload.remark,
+        remark=payload.remark or ("测试" if payload.is_exhibition else ""),
     )
     db.add(ent)
     db.commit()
     db.refresh(ent)
-    return {"id": ent.id}
+    return {"id": ent.id, "relay_team_label": ent.relay_team_label}
 
 
 @router.put("/meets/{meet_id}/entries/{entry_id}")
@@ -412,9 +499,16 @@ def update_entry(meet_id: int, entry_id: int, payload: EntryUpdate, db: Session 
     ent = db.query(Entry).filter(Entry.id == entry_id, Entry.meet_id == meet_id).first()
     if not ent:
         raise HTTPException(404, "报名项不存在")
+    meet = db.query(Meet).filter(Meet.id == meet_id).first()
     data = payload.model_dump(exclude_unset=True)
+    old_exh = bool(ent.is_exhibition)
+    target_unit_id = data.get("unit_id", ent.unit_id)
+    target_event_id = data.get("event_id", ent.event_id)
+    ev = db.query(Event).filter(Event.id == target_event_id, Event.meet_id == meet_id).first()
     if "relay_members" in data:
-        ent.relay_members_json = json.dumps(data.pop("relay_members"), ensure_ascii=False)
+        raw_mems = data.pop("relay_members") or []
+        norm_mems = _validate_and_normalize_relay_members(db, meet_id, target_unit_id, ev, raw_mems)
+        ent.relay_members_json = json.dumps(norm_mems, ensure_ascii=False)
     if "seed_time_str" in data:
         s = data["seed_time_str"] or ""
         try:
@@ -423,6 +517,9 @@ def update_entry(meet_id: int, entry_id: int, payload: EntryUpdate, db: Session 
             raise HTTPException(400, str(exc))
     for k, v in data.items():
         setattr(ent, k, v)
+    db.flush()
+    if meet and bool(ent.is_exhibition) != old_exh:
+        recalculate_event_results(db, meet, ent.event_id)
     db.commit()
     return {"id": ent.id, "updated": True}
 
@@ -485,16 +582,32 @@ def split_relay_team(meet_id: int, entry_id: int, team_size: int = 4, db: Sessio
 async def preview_upload_excel(
     meet_id: int,
     files: List[UploadFile] = File(...),
+    existing_preview_json: Optional[str] = Form(None),
     db: Session = Depends(get_db),
 ):
     meet = db.query(Meet).filter(Meet.id == meet_id).first()
     if not meet:
         raise HTTPException(404, "赛事不存在")
+    existing_preview = None
+    if existing_preview_json:
+        try:
+            existing_preview = json.loads(existing_preview_json)
+        except Exception:
+            existing_preview = None
     loaded = []
     for f in files:
         content = await f.read()
         loaded.append((f.filename or "upload.xlsx", content))
-    return preview_and_audit_workbooks(db, meet, loaded)
+    return preview_and_audit_workbooks(db, meet, loaded, existing_preview=existing_preview)
+
+
+@router.post("/meets/{meet_id}/import/reaudit")
+def reaudit_import_preview(meet_id: int, payload: ImportReauditRequest, db: Session = Depends(get_db)):
+    meet = db.query(Meet).filter(Meet.id == meet_id).first()
+    if not meet:
+        raise HTTPException(404, "赛事不存在")
+    result = reaudit_preview_excluding_files(db, meet, payload.preview_data, payload.remove_files)
+    return {"preview": result}
 
 
 @router.post("/meets/{meet_id}/import/preview-folder")

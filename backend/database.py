@@ -60,5 +60,17 @@ def get_db():
 
 
 def init_db():
+    from sqlalchemy import text
     from backend import models  # noqa: F401
     Base.metadata.create_all(bind=engine)
+    # Lightweight additive SQLite schema migration for existing databases
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(lane_assignments)")).fetchall()}
+        if "reaction_time_ms" not in cols:
+            conn.execute(text("ALTER TABLE lane_assignments ADD COLUMN reaction_time_ms INTEGER"))
+        if "reaction_time_str" not in cols:
+            conn.execute(text("ALTER TABLE lane_assignments ADD COLUMN reaction_time_str VARCHAR(20) DEFAULT ''"))
+        if "splits_json" not in cols:
+            conn.execute(text("ALTER TABLE lane_assignments ADD COLUMN splits_json TEXT DEFAULT '[]'"))
+        if "watches_json" not in cols:
+            conn.execute(text("ALTER TABLE lane_assignments ADD COLUMN watches_json TEXT DEFAULT '[]'"))
